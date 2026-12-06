@@ -7,6 +7,8 @@ import math
 from collections import Counter
 from pathlib import Path
 
+from agreement import agreement, diagnostics, predicted_verdict
+
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
@@ -23,20 +25,25 @@ def one_per_id(rows, expected):
     return result
 
 
-def packet(root):
+def packet_inputs(root):
     m = read(root / "manifest.json")
     for name, expected in m["sha256"].items():
         if digest((root / name).read_bytes()) != expected:
             raise ValueError(f"Frozen file changed: {name}")
+    meta = read(root / "sealed/metadata.json")
+    ids = [i for b in m["batches"] for i in b["ids"]]
+    if len(ids) != m["tasks"] or len(meta) != len(ids) or set(meta) != set(ids):
+        raise ValueError("Batch coverage mismatch")
+    return m, meta
+
+
+def packet(root):
+    m, meta = packet_inputs(root)
     labels_path = root / "review/labels.csv"
     if digest(labels_path.read_bytes()) != (root / "sealed/labels.sha256").read_text().strip():
         raise ValueError("Frozen labels changed")
-    meta = read(root / "sealed/metadata.json")
-    ids = [i for b in m["batches"] for i in b["ids"]]
     with labels_path.open(newline="") as f:
         labels = one_per_id(list(csv.DictReader(f)), meta)
-    if len(ids) != m["tasks"] or len(meta) != len(ids) or set(meta) != set(ids):
-        raise ValueError("Batch coverage mismatch")
     for i, r in labels.items():
         meta[i]["policy"][r["class"]][r["scope"]]
     return m, meta, labels
@@ -84,11 +91,8 @@ def score(labels, meta, answers):
         flag = False
         counts["tasks"] += 1
         if answer is not None:
+            result = predicted_verdict(policy, answer, i)
             c, s, confidence = answer["class"], answer["scope"], answer["confidence"]
-            if (c not in policy or s not in policy[c] or type(confidence) not in (int,float)
-                    or not math.isfinite(confidence) or not 0 <= confidence <= 1):
-                raise ValueError(f"Invalid prediction for {i}")
-            result = policy[c][s]
             flag = confidence >= .5 and result == "over-provisioned"
             counts["answered"] += 1
             counts["class_match"] += c == ref["class"]
@@ -241,50 +245,63 @@ def heuristic_report(tasks_path, meta, labels, exclude=()):
     }
 
 
-def compare(root, m, meta, labels, results, config):
+def model_config(m, config):
     models = read(config)
     if (set(models) != set(m["arms"]) or models["v4-haiku"] != models["candidate-haiku"]
             or models["candidate-haiku"] == models["candidate-sonnet"] or not all(models.values())):
         raise ValueError("Expected two identical pinned Haiku IDs and one distinct Sonnet ID")
+    return models
+
+
+def arm_receipts(root, m, arm, model, results):
+    answers, totals = {}, Counter()
+    receipt_hash = hashlib.sha256()
+    missing_meters = set()
+    dollars = 0
+    cost_known = True
+    for batch in m["batches"]:
+        path = results / arm / (Path(batch["file"]).stem + ".json")
+        data = path.read_bytes()
+        receipt_hash.update(hashlib.sha256(data).digest())  # fixed-length digests in manifest batch order
+        receipt = json.loads(data)
+        _, fingerprint = spec(root, m, arm, batch, model)
+        if receipt["request_sha256"] != fingerprint or receipt["model"] != model:
+            raise ValueError(f"Request identity mismatch: {path}")
+        if receipt["status"] == "ok":
+            ids = batch["ids"]
+            indexed = one_per_id(receipt["tasks"], [f"t{j}" for j in range(len(ids))])
+            for j, i in enumerate(ids):
+                answers[i] = indexed[f"t{j}"]
+        elif receipt["status"] != "failed" or receipt.get("tasks"):
+            raise ValueError(f"Invalid terminal status: {path}")
+        for k in ("input_tokens","cache_write_tokens","cache_read_tokens","output_tokens"):
+            val = receipt["usage"][k]
+            if val is None:
+                missing_meters.add(k)
+                cost_known = False
+                continue
+            if type(val) is not int or val < 0:
+                raise ValueError(f"Invalid usage: {path}")
+            totals[k] += val
+        usd = receipt["usd"]
+        if usd is None:
+            cost_known = False
+        elif type(usd) in (int,float) and math.isfinite(usd) and usd >= 0:
+            dollars += usd
+        else:
+            raise ValueError(f"Invalid cost: {path}")
+    totals.update({k: 0 for k in missing_meters})
+    usage = {k: None if k in missing_meters else v for k, v in totals.items()}
+    return answers, usage, dollars if cost_known else None, receipt_hash.hexdigest()
+
+
+def compare(root, m, meta, labels, results, config):
+    models = model_config(m, config)
     summary, metrics = {}, {}
     for arm in m["arms"]:
-        answers, totals = {}, Counter()
-        missing_meters = set()
-        dollars = 0
-        cost_known = True
-        for batch in m["batches"]:
-            path = results / arm / (Path(batch["file"]).stem + ".json")
-            receipt = read(path)
-            _, fingerprint = spec(root, m, arm, batch, models[arm])
-            if receipt["request_sha256"] != fingerprint or receipt["model"] != models[arm]:
-                raise ValueError(f"Request identity mismatch: {path}")
-            if receipt["status"] == "ok":
-                ids = batch["ids"]
-                indexed = one_per_id(receipt["tasks"], [f"t{j}" for j in range(len(ids))])
-                for j, i in enumerate(ids):
-                    answers[i] = indexed[f"t{j}"]
-            elif receipt["status"] != "failed" or receipt.get("tasks"):
-                raise ValueError(f"Invalid terminal status: {path}")
-            for k in ("input_tokens","cache_write_tokens","cache_read_tokens","output_tokens"):
-                val = receipt["usage"][k]
-                if val is None:
-                    missing_meters.add(k)
-                    cost_known = False
-                    continue
-                if type(val) is not int or val < 0:
-                    raise ValueError(f"Invalid usage: {path}")
-                totals[k] += val
-            usd = receipt["usd"]
-            if usd is None:
-                cost_known = False
-            elif type(usd) in (int,float) and math.isfinite(usd) and usd >= 0:
-                dollars += usd
-            else:
-                raise ValueError(f"Invalid cost: {path}")
+        answers, usage, dollars, _ = arm_receipts(root, m, arm, models[arm], results)
         stats, metrics[arm] = score(labels, meta, answers)
-        totals.update({k: 0 for k in missing_meters})
-        usage = {k: None if k in missing_meters else v for k, v in totals.items()}
-        summary[arm] = {**stats, "usage":usage, "estimated_usd":dollars if cost_known else None}
+        summary[arm] = {**stats, "usage": usage, "estimated_usd": dollars}
     for a,b in zip(m["arms"], m["arms"][1:]):
         gains = [i for i in labels if metrics[b][i] and not metrics[a][i]]
         losses = [i for i in labels if metrics[a][i] and not metrics[b][i]]
@@ -294,6 +311,26 @@ def compare(root, m, meta, labels, results, config):
             "additional_usd_per_net_correct_verdict":
                 (cb-ca)/net if net > 0 and None not in (ca, cb) else None}
     return summary
+
+
+def source_options(parser, prefix=""):
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument(f"--{prefix}heuristic", type=Path, metavar="TASKS_JSON")
+    group.add_argument(f"--{prefix}arm", nargs=3, metavar=("ARM", "MODELS_JSON", "RESULTS"))
+
+
+def answer_source(root, m, meta, tasks, arm_args):
+    if tasks is not None:
+        data = tasks.read_bytes()
+        answers, flags, _, backend = heuristic_answers(tasks, meta, json.loads(data))
+        return answers, flags, {"type": "heuristic", "tasks_sha256": digest(data),
+                                "classifier_backend": backend or "not checked: no usage.json"}
+    arm, config, results = arm_args
+    if arm not in m["arms"]:
+        raise ValueError("Unknown receipt arm")
+    model = model_config(m, Path(config))[arm]
+    answers, _, _, fingerprint = arm_receipts(root, m, arm, model, Path(results))
+    return answers, None, {"type": "receipts", "arm": arm, "receipt_set_sha256": fingerprint}
 
 
 if __name__ == "__main__":
@@ -313,7 +350,19 @@ if __name__ == "__main__":
     heur = sub.add_parser("heuristic")
     heur.add_argument("tasks",type=Path)
     heur.add_argument("--exclude", default="", help="comma-separated aliases, e.g. changed inputs")
+    paired = sub.add_parser("agreement")
+    source_options(paired, "left-")
+    source_options(paired, "right-")
+    paired.add_argument("--disagreement-aliases", action="store_true")
+    source_options(sub.add_parser("diagnostics"))
     args = parser.parse_args()
+    if args.command == "agreement":
+        m, meta = packet_inputs(args.root)
+        left, left_flags, left_info = answer_source(args.root, m, meta, args.left_heuristic, args.left_arm)
+        right, right_flags, right_info = answer_source(args.root, m, meta, args.right_heuristic, args.right_arm)
+        report = agreement(meta, left, right, left_flags, right_flags, args.disagreement_aliases)
+        print(json.dumps({"left": left_info, "right": right_info, **report}, indent=2))
+        raise SystemExit(0)
     m, meta, labels = packet(args.root)
     if args.command == "verify":
         print(f"{len(labels)} frozen labels; {len(m['batches'])} verified batches")
@@ -321,6 +370,9 @@ if __name__ == "__main__":
         changes = check_current_inputs(args.root, meta)
         print(json.dumps({"unchanged":len(meta)-len(changes), "changed":changes}, indent=2))
         raise SystemExit(1 if changes else 0)
+    elif args.command == "diagnostics":
+        answers, _, info = answer_source(args.root, m, meta, args.heuristic, args.arm)
+        print(json.dumps({"source": info, **diagnostics(meta, labels, answers)}, indent=2))
     elif args.command == "archive":
         by_task = {r["task_id"]:r for r in map(json.loads,args.cache.read_text().splitlines()) if r["v"]=="v4"}
         saved = {}
