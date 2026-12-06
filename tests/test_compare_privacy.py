@@ -12,6 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests.test_ccmonitor import Fixture, _h, _m, _say
 from tests.test_compare_heuristic import ROOT, SCRIPT, Packet, compare, good_rows, usage_for
 
 MARKER = "SYNTHETIC-MARKER-7f3a"
@@ -58,6 +59,23 @@ class PrivacyRegressionTests(unittest.TestCase):
         valid = run_cli(Packet(self, good_rows(), usage_for("heuristic")))
         self.assertEqual(valid.returncode, 0, valid.stderr)
         self.assertEqual(json.loads(valid.stdout)["size_sources"], {"footprint": 3, "unknown": 1})
+
+    def test_malformed_source_fields_report_fixed_diagnostics(self):
+        cases = [
+            ("s@1", "source", {MARKER: 1}, "Not a heuristic label: A1"),
+            ("s@3", "source", [MARKER], "Invalid inherited link: A3"),
+            ("s@1", "size_source", [MARKER], "Size source not written by the heuristic: A1"),
+        ]
+        for task_id, field, value, diagnostic in cases:
+            with self.subTest(task=task_id, field=field):
+                rows = good_rows()
+                row = next(row for row in rows if row["id"] == task_id)
+                row[field] = value
+                result = run_cli(Packet(self, rows))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr.splitlines()[-1], f"ValueError: {diagnostic}")
+                self.assertNotIn(MARKER, result.stderr)
 
     def test_dangling_usage_companion_is_refused(self):
         p = Packet(self, good_rows())
@@ -122,6 +140,41 @@ class CompanionControlTests(unittest.TestCase):
             rows = json.loads((Path(out) / "tasks.json").read_text())
         self.assertTrue(rows)
         self.assertLessEqual({r["size_source"] for r in rows}, compare.HEURISTIC_SIZE_SOURCES)
+
+    def test_scorer_accepts_the_sources_exported_by_each_heuristic_route(self):
+        project = Fixture([
+            _h(0, "continue", "orphan", "missing"), _m(1, "a", "orphan"),
+            _h(2, "Review the orchard parser", "direct", "a"),
+            _m(3, "b", "direct", content=_say("I can fix the parser.")),
+            _h(4, "yes", "accept", "b"), _m(5, "c", "accept", content=_say("Done.")),
+            _h(6, "continue", "inherit", "c"),
+            _m(7, "d", "inherit", content=_say("There are several options.")),
+            _h(8, "yes", "uncertain", "d"), _m(9, "e", "uncertain"),
+        ])
+        with tempfile.TemporaryDirectory() as out:
+            subprocess.run([sys.executable, "-B", "-m", "ccmonitor", "--no-config", "--classifier", "heuristic",
+                            "--projects-dir", str(project.root), "--out", out],
+                           capture_output=True, text=True, cwd=ROOT, check=True)
+            rows = json.loads((Path(out) / "tasks.json").read_text())
+            usage = json.loads((Path(out) / "usage.json").read_text())
+
+        self.assertEqual([r["route"] for r in rows], ["uncertain", "direct", "accept", "inherit", "uncertain"])
+        # Exact coverage in both directions: a new allowed source needs a producer example.
+        self.assertEqual({r["source"] for r in rows if not r["inherited_from"]}, compare.HEURISTIC_SOURCES)
+        self.assertEqual({r["source"] for r in rows if r["inherited_from"]}, compare.INHERITED_SOURCES)
+        self.assertEqual({r["size_source"] for r in rows}, compare.HEURISTIC_SIZE_SOURCES)
+
+        # Gold labels are immaterial here; every exported row must be scorable.
+        gold = [(f"A{i}", row["id"], "chore", "small") for i, row in enumerate(rows, 1)]
+        result = run_cli(Packet(self, rows, usage, gold))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["frozen_policy"]["answered"], 5)
+        self.assertEqual(report["label_sources"], {
+            "heuristic (action unknown)": 1, "heuristic": 1, "heuristic (offered action)": 1,
+            "inherited": 1, "inherited (uncertain)": 1,
+        })
+        self.assertEqual(report["size_sources"], {"footprint": 4, "unknown": 1})
 
 
 if __name__ == "__main__":
