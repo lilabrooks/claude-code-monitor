@@ -8,7 +8,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from ccmonitor.classify import POLICY, SIZES, verdict_for_size
+from ccmonitor.classify import POLICY, SIZES, fit_report, verdict_for_size
+from ccmonitor.parse import load
+from tests.test_ccmonitor import Fixture, _asst, _ids, _t, _user
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / "experiments/classifier-comparison/compare.py"
@@ -18,8 +20,8 @@ import compare  # noqa: E402
 MODEL, EFFORT = "claude-opus-5-5", "max"
 
 
-def policy_table():
-    table = {c: {s: verdict_for_size(c, MODEL, EFFORT, s)[0] for s in [*SIZES, "unknown"]} for c in POLICY}
+def policy_table(model=MODEL, effort=EFFORT):
+    table = {c: {s: verdict_for_size(c, model, effort, s)[0] for s in [*SIZES, "unknown"]} for c in POLICY}
     table["unknown"] = dict.fromkeys([*SIZES, "unknown"], "unassessed (action unknown)")
     return table
 
@@ -35,7 +37,7 @@ def link(parent_row):
 
 # Gold: (alias, task id, reviewer class, reviewer scope)
 GOLD = [("A1", "s@1", "architecture", "small"),    # frozen over-provisioned
-        ("A2", "s@2", "architecture", "medium"),   # frozen right-sized
+        ("A2", "s@2", "exploration", "medium"),   # frozen right-sized
         ("A3", "s@3", "chore", "small"),           # frozen over-provisioned
         ("A4", "s@4", "unknown", "unknown")]       # abstention
 PARENT = row("s@0", "chore", "medium", "over-provisioned")
@@ -47,9 +49,8 @@ def good_rows():
         # The frozen policy flags a small architecture task under Opus/max; the exported verdict relaxes a
         # footprint size to the medium bound and does not (the B04 shape).
         row("s@1", "architecture", "small", "right-sized"),
-        # The exported verdict flags where the frozen table, for the same class and size, does not (as when the
-        # task's current configuration differs from the archived one the table was frozen with).
-        row("s@2", "architecture", "medium", "over-provisioned"),
+        # The same exploration task used Haiku/medium in the archive and Opus/max in the current export.
+        {**row("s@2", "exploration", "medium", "over-provisioned"), "model": MODEL, "effort": EFFORT},
         # fit_report marks a verdict below the 0.5 threshold; the queue must not list it.
         row("s@3", "chore", "small", "over-provisioned (low confidence)", source="inherited (uncertain)",
             confidence=0.3, parent=link(PARENT)),
@@ -65,8 +66,11 @@ class Packet:
         self.root = Path(tmp.name) / "packet"
         for sub in ("review", "sealed"):
             (self.root / sub).mkdir(parents=True)
-        table = policy_table()
-        meta = {a: {"source": t, "key": f"k{a}", "route": "direct", "policy": table} for a, t, _, _ in gold}
+        meta = {}
+        for alias, task, _, _ in gold:
+            model, effort = ("claude-haiku-5-5", "medium") if task == "s@2" else (MODEL, EFFORT)
+            meta[alias] = {"source": task, "key": f"k{alias}", "route": "direct", "model": model, "effort": effort,
+                           "policy": policy_table(model, effort)}
         (self.root / "sealed/metadata.json").write_text(json.dumps(meta))
         with (self.root / "review/labels.csv").open("w", newline="") as f:
             w = csv.writer(f)
@@ -102,6 +106,29 @@ class HeuristicScoreTests(unittest.TestCase):
         self.assertEqual(table["chore"]["small"], "over-provisioned")
         self.assertEqual(verdict_for_size("architecture", MODEL, EFFORT, "small", relax_only=True)[0],
                          "right-sized")
+
+    def test_a2_verdicts_match_the_heuristic_producer(self):
+        rows = good_rows()
+        packet = Packet(self, rows)
+        _, meta, labels = compare.packet(packet.root)
+        archived = meta["A2"]
+        current = next(r for r in rows if r["id"] == archived["source"])
+        frozen = archived["policy"][labels["A2"]["class"]][labels["A2"]["scope"]]
+        self.assertEqual((frozen, current["verdict"]), ("right-sized", "over-provisioned"))
+
+        for config, expected in [(archived, frozen), (current, current["verdict"])]:
+            with self.subTest(model=config["model"], effort=config["effort"]):
+                # Four linked calls give this read-only task a medium footprint in both runs.
+                lines = [_ids(_user(_t(0), "Find and list the orchard parser files"), "prompt")]
+                parent = "prompt"
+                for n in range(1, 5):
+                    msg = f"call{n}"
+                    lines.append(_ids(_asst(_t(n), msg, config["model"], effort=config["effort"]), msg, parent))
+                    parent = msg
+                actual, = fit_report(load(Fixture(lines).root))["tasks"]
+                self.assertEqual((actual["model"], actual["effort"]), (config["model"], config["effort"]))
+                self.assertEqual((actual["class"], actual["size"], actual["size_source"], actual["verdict"]),
+                                 (current["class"], current["size"], current["size_source"], expected))
 
     def test_frozen_policy_and_dashboard_flags_are_scored_separately(self):
         report = Packet(self, good_rows()).report()
@@ -175,15 +202,24 @@ class HeuristicScoreTests(unittest.TestCase):
         loop_b = row("s@9", "chore", "small", "over-provisioned", source="inherited", parent=link(loop_a))
         loop_a["inherited_from"] = link(loop_b)
         rows[3] = {**rows[3], "inherited_from": link(loop_a)}
-        with self.assertRaisesRegex(ValueError, "Cycle"):
-            Packet(self, rows + [loop_a, loop_b]).report()
+        inherited_cycle = rows + [loop_a, loop_b]
+
         # A malformed cycle through a heuristic-tagged row.
         rows = good_rows()
         tagged = row("s@8", "chore", "small", "over-provisioned")
         rows[3] = {**rows[3], "inherited_from": link(tagged)}
         tagged["inherited_from"] = link(rows[3])
-        with self.assertRaisesRegex(ValueError, "Cycle"):
-            Packet(self, rows + [tagged]).report()
+        for label, cyclic_rows in [("inherited", inherited_cycle), ("heuristic-tagged", rows + [tagged])]:
+            with self.subTest(cycle=label):
+                packet = Packet(self, cyclic_rows)
+                cmd = [sys.executable, "-B", str(SCRIPT), str(packet.root), "heuristic", str(packet.tasks)]
+                try:
+                    result = subprocess.run(cmd, capture_output=True, text=True, timeout=3, cwd=ROOT)
+                except subprocess.TimeoutExpired:
+                    self.fail("Scorer did not reject the provenance cycle within 3 seconds")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+                self.assertEqual(result.stderr.splitlines()[-1], "ValueError: Cycle in inherited_from links: A3")
 
     def test_missing_rows_fail(self):
         with self.assertRaisesRegex(ValueError, "Task missing"):
