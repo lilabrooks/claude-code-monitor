@@ -64,7 +64,7 @@ Select a flagged request to see why it was flagged, which model and effort it us
 
 ![Frost-alarm lookup flagged for using Opus 4.1. At the same usage, the Sonnet 5.5 trial costs an estimated $23.57 versus $179.23, a potential saving of $155.66.](docs/images/demo-review-queue-detail.png)
 
-**How much confidence should I place in a flag?** The confidence score applies to the task type. It has not been calibrated as a probability of correctness. In a blind comparison on 48 tasks from previously unreviewed sessions, the earlier Haiku v4 classifier agreed with one reviewer’s model-fit verdict on 37 tasks. Comparable blind results are unavailable for the current v5 inputs and the default local heuristic. [Class, scope, and verdict results, including follow-ups](docs/classifier.md#how-it-was-tested)
+**How much confidence should I place in a flag?** The confidence score applies to the task type. It has not been calibrated as a probability of correctness. In a blind comparison on 48 tasks from previously unreviewed sessions, the earlier Haiku v4 classifier agreed with one reviewer’s model-fit verdict on 37 tasks. Against the same reviewer's labels on that random pilot, the default local heuristic matched 39 of 48 verdicts, but only 23 of 42 on a separate set of follow-up prompts. Comparable blind results are unavailable for the current v5 model inputs. [Class, scope, and verdict results, including follow-ups](docs/classifier.md#how-it-was-tested)
 
 ## Prices and report files
 

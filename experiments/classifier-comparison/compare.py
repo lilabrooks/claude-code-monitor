@@ -115,6 +115,27 @@ def score(labels, meta, answers):
     return dict(counts), bits
 
 
+def heuristic_answers(tasks_path, meta):
+    """Map each gold task to its row in a local heuristic scan's tasks.json."""
+    rows = {r["id"]: r for r in read(tasks_path)}
+    answers, sources = {}, Counter()
+    for i, entry in meta.items():
+        row = rows.get(entry["source"])
+        if row is None:
+            raise ValueError(f"Task missing from {tasks_path}: {i}")
+        origin, seen = row, set()
+        while origin["inherited_from"] and origin["id"] not in seen:
+            seen.add(origin["id"])
+            origin = rows.get(origin["inherited_from"]["task"], {"source": "missing parent",
+                                                                  "inherited_from": None, "id": None})
+        if not origin["source"].startswith("heuristic"):
+            raise ValueError(f"Not a heuristic label ({origin['source']}): {i}")
+        sources[row["source"]] += 1
+        answers[i] = {"class": row["class"], "confidence": row["confidence"],
+                      "scope": row["size"] if row["size"] in ("small", "medium", "large") else "unknown"}
+    return answers, dict(sources)
+
+
 def compare(root, m, meta, labels, results, config):
     models = read(config)
     if (set(models) != set(m["arms"]) or models["v4-haiku"] != models["candidate-haiku"]
@@ -184,6 +205,8 @@ if __name__ == "__main__":
     run = sub.add_parser("score")
     run.add_argument("models",type=Path)
     run.add_argument("results",type=Path)
+    heur = sub.add_parser("heuristic")
+    heur.add_argument("tasks",type=Path)
     args = parser.parse_args()
     m, meta, labels = packet(args.root)
     if args.command == "verify":
@@ -207,5 +230,9 @@ if __name__ == "__main__":
         b = next(b for b in m["batches"] if b["file"]==args.batch)
         body, fingerprint = spec(args.root, m, args.arm, b, args.model)
         print(json.dumps({"request_sha256":fingerprint,"body":body},ensure_ascii=False))
+    elif args.command == "heuristic":
+        answers, sources = heuristic_answers(args.tasks, meta)
+        print(json.dumps({"tasks_sha256": digest(args.tasks.read_bytes()), "label_sources": sources,
+                          **score(labels, meta, answers)[0]}, indent=2))
     else:
         print(json.dumps(compare(args.root,m,meta,labels,args.results,args.models),indent=2))

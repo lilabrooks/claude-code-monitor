@@ -37,7 +37,17 @@ python3 -B experiments/classifier-comparison/compare.py "$EVAL_DIR/paired-blind-
 python3 -B experiments/classifier-comparison/compare.py "$EVAL_DIR/paired-blind-v1" archive "$V4_CACHE"
 ```
 
-The last command is a descriptive historical baseline. The CLI run had different batching and provider conditions. Its answers cannot substitute for the matched v4 Haiku arm. The score uses the archived task's observed model and effort, a frozen lookup table of the local policy outcomes, and the original confidence threshold of 0.5 for queue flags.
+The last command is a descriptive historical baseline.
+
+To score the default heuristic against the same gold labels, scan every session without a date filter and pass the scan's `tasks.json`. The command refuses rows labeled by a model, rows inherited from one, and gold tasks absent from the scan. Its output includes the `tasks.json` digest and the label sources it scored.
+
+```sh
+python3 -B -m ccmonitor --no-config --classifier heuristic --out "$HEURISTIC_OUT"
+python3 -B experiments/classifier-comparison/compare.py "$EVAL_DIR/paired-blind-v1" heuristic "$HEURISTIC_OUT/tasks.json"
+python3 -B experiments/classifier-comparison/compare.py "$EVAL_DIR/followups-blind-v1" heuristic "$HEURISTIC_OUT/tasks.json"
+```
+
+The heuristic reads the current transcripts, so a parser change can move its labels without changing the frozen excerpts. Run `check-current-inputs` alongside it and report changed IDs. Keep `$HEURISTIC_OUT` outside the checkout; its `tasks.json` holds request text. The CLI run had different batching and provider conditions. Its answers cannot substitute for the matched v4 Haiku arm. The score uses the archived task's observed model and effort, a frozen lookup table of the local policy outcomes, and the original confidence threshold of 0.5 for queue flags.
 
 After Claude's fixes, rerun the input check. Inspect any changed IDs locally for route, ownership, excerpt and project eligibility. Keep the archived pilot as historical evidence. For a deployment comparison, make a new version for the same selected IDs, with corrected inputs and actual configuration. Reblind changed excerpts before opening predictions, keep all eligible rows paired, report tasks that left the inference population separately, and report the denominator. Never substitute a new task for one that became inherited or ineligible. Explicitly check data approval before ever submitting personal-account excerpts to a work account.
 

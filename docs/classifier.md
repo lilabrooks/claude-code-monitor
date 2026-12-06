@@ -51,4 +51,15 @@ python3 -B -m unittest
 
 The ten unscored follow-ups had changed inputs. Only two of eight retries could be scored. Of five scorable tasks whose action was clear to the reviewer but whose scope was unknown, Haiku matched the class on four and returned unknown scope on one; none matched both. A separate check of 11 inherited rows found eight matching classes, six matching scopes, and eight matching verdicts. Those rows describe the router copying a parent’s label.
 
-The samples have different selection rules and should be read separately. They measure agreement with one reviewer on the available excerpts. Performance of the current v5 input path, the revised candidate prompt, and Sonnet on Bedrock remains unmeasured in these comparisons. The [paired comparison protocol](../experiments/classifier-comparison/README.md) describes how to hold inputs and policy fixed for a future test. Historical transcripts and reviewer handoffs stay outside the repository.
+The samples have different selection rules and should be read separately. They measure agreement with one reviewer on the available excerpts. Performance of the current v5 input path, the revised candidate prompt, and Sonnet on Bedrock remains unmeasured in these comparisons.
+
+**Default heuristic against the same frozen labels.** In December 2026, a local heuristic scan of the current transcripts was scored against the frozen gold labels of the two later cohorts: the random pilot and all 42 follow-ups. No new labels were made and no provider was called. Every gold task had a heuristic row; eight follow-ups were inherited continuations of heuristic parents and are scored as the dashboard shows them.
+
+| Cohort | Class agreement | Scope agreement | Verdict agreement | Over-provisioned flags at 0.5: correct / wrong / missed |
+|---|---:|---:|---:|---:|
+| Random pilot | 29/48 (60%) | 28/48 (58%) | 39/48 (81%) | 11 / 3 / 3 |
+| Targeted follow-ups, all 42 | 20/42 (48%) | 16/42 (38%) | 23/42 (55%) | 6 / 7 / 13 |
+
+Verdict agreement runs well above class agreement because the policy is coarse: several classes give the same verdict for a given model and effort. For scale, 29 of the 48 random gold verdicts are right-sized, so a classifier that never flagged a task would match 29. On follow-ups the heuristic misses most flags the reviewer would raise and makes eight wrong actionable flags. Its class confidence separates only partly: on the random pilot, 7 of 8 labels below 0.5 had the wrong class, as did 12 of 40 at or above it.
+
+Read these with the same limits as the table above, plus three more. The reviewer labeled excerpts only, while the heuristic also reads tool activity. Four follow-ups (F01, F18, F37, F39) now have a different route or excerpt than the frozen packet. Twenty-five of the 27 follow-up sessions also contributed tasks to earlier reviews, and whether the heuristic was tuned on those reviews was not checked. The heuristic and Haiku v4 rows come from different runs and are not a paired comparison; at 48 tasks, a difference of a few verdicts is within noise. The [paired comparison protocol](../experiments/classifier-comparison/README.md) describes how to hold inputs and policy fixed for a future test. Historical transcripts and reviewer handoffs stay outside the repository.
