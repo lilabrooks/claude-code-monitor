@@ -119,6 +119,10 @@ def score(labels, meta, answers):
 # sources and marks failed-request fallbacks with "classifier failed"; neither is a heuristic answer.
 HEURISTIC_SOURCES = {"heuristic", "heuristic (offered action)", "heuristic (action unknown)"}
 INHERITED_SOURCES = {"inherited", "inherited (uncertain)"}
+# Size sources the heuristic path of fit_report writes: "footprint" for every labelled task and "unknown"
+# for an uncertain acceptance with no action. An inherited row keeps its own footprint unless its parent's
+# size came from a request scope, which only a model answer gives.
+HEURISTIC_SIZE_SOURCES = {"footprint", "unknown"}
 
 
 def scan_backend(tasks_path):
@@ -127,10 +131,18 @@ def scan_backend(tasks_path):
     Errors name the problem, never the file's contents.
     """
     usage = tasks_path.parent / "usage.json"
-    if not usage.exists():
-        return None
     try:
-        data = json.loads(usage.read_bytes())
+        usage.lstat()  # a dangling or inaccessible entry exists; only a missing one is absent
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise ValueError(f"{usage} could not be checked ({type(error).__name__})") from None
+    try:
+        raw = usage.read_bytes()
+    except OSError as error:
+        raise ValueError(f"{usage} exists but could not be read ({type(error).__name__})") from None
+    try:
+        data = json.loads(raw)
     except (ValueError, UnicodeDecodeError):
         raise ValueError(f"{usage} is not valid JSON") from None
     findings = data.get("findings") if isinstance(data, dict) else None
@@ -159,9 +171,10 @@ def _check_provenance(rows, row, alias):
         chain.append(rows[pid])
     for child, parent in zip(chain, chain[1:]):
         if child["source"] not in INHERITED_SOURCES or child["inherited_from"].get("source") != parent["source"]:
-            raise ValueError(f"Invalid inherited link ({child['source']}): {alias}")
+            # Never echo a source: a model run writes its backend and model identifier there.
+            raise ValueError(f"Invalid inherited link: {alias}")
     if chain[-1]["source"] not in HEURISTIC_SOURCES:
-        raise ValueError(f"Not a heuristic label ({chain[-1]['source']}): {alias}")
+        raise ValueError(f"Not a heuristic label: {alias}")
 
 
 def heuristic_answers(tasks_path, meta, task_rows):
@@ -182,6 +195,8 @@ def heuristic_answers(tasks_path, meta, task_rows):
         if row is None:
             raise ValueError(f"Task missing from {tasks_path}: {i}")
         _check_provenance(rows, row, i)
+        if row["size_source"] not in HEURISTIC_SIZE_SOURCES:
+            raise ValueError(f"Size source not written by the heuristic: {i}")
         origins[i] = (row["source"], row["size_source"])
         answers[i] = {"class": row["class"], "confidence": row["confidence"],
                       "scope": row["size"] if row["size"] in ("small", "medium", "large") else "unknown"}
