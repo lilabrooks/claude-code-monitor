@@ -59,9 +59,28 @@ python3 -B -m unittest
 
 The ten unscored follow-ups had changed inputs. Only two of eight retries could be scored. Of five scorable tasks whose action was clear to the reviewer but whose scope was unknown, Haiku matched the class on four and returned unknown scope on one; none matched both. A separate check of 11 inherited rows found eight matching classes, six matching scopes, and eight matching verdicts. Those rows describe the router copying a parent’s label.
 
-The samples have different selection rules and should be read separately. They measure agreement with one reviewer on the available excerpts. These comparisons give no matched accuracy result for v5 inputs, the revised prompt, or Sonnet. The next comparison holds the access route fixed across all three arms and scores the resulting labels offline.
+### Matched Haiku and Sonnet comparison
 
-**Default heuristic against the same frozen labels.** In December 2026, a local heuristic scan of the current transcripts was scored against the frozen gold labels of the two later cohorts: the random pilot and all 42 follow-ups. No new labels were made and no provider was called. Every gold task had a heuristic row; eight follow-ups were inherited from heuristic parents.
+The same 48 random tasks and 42 targeted follow-ups were each classified three ways through the first-party Claude Pro CLI. Both Haiku arms used `claude-haiku-5-5`. The third arm used `claude-sonnet-5-5` with the revised prompt. Each row uses the full cohort as its denominator. Two single-task Sonnet requests returned invalid structured output, one per cohort. Both count as misses.
+
+| Cohort | Prompt and model | Task type matches | Scope matches | Exact policy verdict matches | Wrong actionable flags |
+|---|---|---:|---:|---:|---:|
+| Random (48) | v4 Haiku | 33 | 39 | 36 | 4 |
+| Random (48) | Revised Haiku | 39 | 37 | 41 | 3 |
+| Random (48) | Revised Sonnet | 40 | 34 | 39 | 6 |
+| Follow-ups (42) | v4 Haiku | 34 | 30 | 31 | 6 |
+| Follow-ups (42) | Revised Haiku | 35 | 28 | 30 | 6 |
+| Follow-ups (42) | Revised Sonnet | 29 | 25 | 27 | 8 |
+
+Revising the Haiku prompt corrected seven random-task verdicts and lost two. On follow-ups it corrected one and lost two. Revised Haiku correctly left scope unknown on zero of the six follow-ups where the reviewer could identify the class but lacked evidence for scope. Sonnet produced more wrong actionable flags in both cohorts. These results support keeping the current defaults while testing scope on fresh labels.
+
+The 78 requests used **287,597 tokens** against a planning estimate of 830,250. The CLI reported 156 uncached input tokens, 133,403 cache-write tokens, 115,097 cache-read tokens and 38,941 output tokens, including both failures. The subscription's dollar charge and quota deduction per run were unavailable. The CLI's terminal structured-output event required a receipt-parser correction before gold scoring. The frozen requests, served models and settings stayed the same.
+
+One reviewer supplied the blind labels and also wrote the revised prompt. Twenty-five of the 27 follow-up sessions contained a different task from an earlier review. Four frozen follow-ups now have a different route or excerpt. On the 38 unchanged inputs, verdict matches were 28 for v4 Haiku, 27 for revised Haiku and 25 for revised Sonnet. This comparison measures frozen-policy agreement on these two samples through one access route. Confidence calibration and repeatability remain open questions. [Aggregate metrics and evaluation details](https://github.com/lilabrooks/claude-code-monitor/issues/30)
+
+### Default heuristic against the same frozen labels
+
+In December 2026, a local heuristic scan of the current transcripts was scored against the frozen gold labels of the two later cohorts: the random pilot and all 42 follow-ups. No new labels were made and no provider was called. Every gold task had a heuristic row; eight follow-ups were inherited from heuristic parents.
 
 The scan is scored two ways, each against the reviewer's frozen-policy flags. The **frozen-policy** score maps the heuristic's class and exported size through each task's frozen policy table, as a model arm's answer would be. It is the benchmark for comparing classifiers, not what the dashboard shows. The **dashboard** score counts the tasks the review queue lists: those whose exported verdict is exactly `over-provisioned`. That verdict lets a footprint size relax the medium policy bound but never tighten it, and it marks labels below the confidence threshold.
 
@@ -77,4 +96,4 @@ The size column compares activity with intent. All 48 random-pilot sizes and 40 
 
 Frozen-policy verdict agreement exceeds class agreement partly because several classes share a verdict for a given model and effort: on the random pilot, 11 of the 39 matching verdicts had the wrong class. For two of those 11, the size also differed in a way that changed the verdict, so the match came from offsetting errors rather than from the policy's coarseness alone. For scale, a constant debugging/medium label matched 29 of 48 frozen verdicts and raised no over-provisioned flags; it tied for best among the 24 constant class and size labels. Its 29 matches were 27 `right-sized` and 2 `right-sized (effort unknown)` verdicts. Separately, 29 of the 48 gold verdicts are plain `right-sized`. Class confidence separates only partly: on the random pilot, 7 of 8 labels below 0.5 had the wrong class, as did 12 of 40 at or above it.
 
-The four follow-ups F01, F18, F37 and F39 now have a different route or excerpt than the frozen packet. The 42-task row scores them as the current parser sees them; the 38-task row leaves them out. Read all of these with the same limits as the Haiku table, plus three more. The reviewer labeled excerpts only, while the heuristic also reads tool activity. Twenty-five of the 27 follow-up sessions also contributed tasks to earlier reviews, and whether the heuristic was tuned on those reviews was not checked. The heuristic and Haiku v4 rows come from different runs and are not a paired comparison; at 48 tasks, a difference of a few verdicts is within noise. The [paired comparison protocol](../experiments/classifier-comparison/README.md) describes how to hold inputs and policy fixed for a future test. Historical transcripts and reviewer handoffs stay outside the repository.
+The four follow-ups F01, F18, F37 and F39 now have a different route or excerpt than the frozen packet. The 42-task row scores them as the current parser sees them; the 38-task row leaves them out. Read all of these with the same limits as the Haiku table, plus three more. The reviewer labeled excerpts only, while the heuristic also reads tool activity. Twenty-five of the 27 follow-up sessions also contributed tasks to earlier reviews, and whether the heuristic was tuned on those reviews was not checked. The heuristic and Haiku v4 rows come from different runs and are not a paired comparison; at 48 tasks, a difference of a few verdicts is within noise. The [paired comparison protocol](../experiments/classifier-comparison/README.md) describes how to hold inputs and policy fixed across the three arms. Historical transcripts and reviewer handoffs stay outside the repository.
