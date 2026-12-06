@@ -1,5 +1,6 @@
 # Claude Code Monitor
 
+[![CI](https://github.com/lilabrooks/claude-code-monitor/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lilabrooks/claude-code-monitor/actions/workflows/ci.yml)
 [![Python 3.11 or newer](docs/images/python-version.svg)](pyproject.toml)
 [![MIT License](docs/images/license-mit.svg)](LICENSE)
 
