@@ -344,34 +344,64 @@ def project_roots(project: str, cwds) -> list[str]:
 
 
 ANTECEDENT_KEEP = 2000
-FENCE = "```"
-CLIP_LINE_SLACK = 200  # how far a cut may move forward to reach a line start
+_BACKTICKS = re.compile(r"`+")
+# A fenced block or a blank line terminates the search for an inline closer.
+_INLINE_END = {width: re.compile(r"(?<!`)" + "`" * width + r"(?!`)|\n(?:[ \t]*\n| {0,3}(?=`{3}))")
+               for width in (1, 2)}
 
 
-_CLOSED_FENCE = re.compile(r"```.*?```", re.S)  # paired from the start: the count before a cut is even here
+def code_ranges(text: str):
+    """Yield opener start, body start, body end and span end for backtick-delimited text.
+
+    Fences can cross paragraphs and close on a run at least as wide as their opener.
+    With no closer, the last two bounds coincide. An unmatched inline opener is
+    literal prose; returning it lets clipping preserve that marker without masking it.
+    """
+    pos = 0
+    while opener := _BACKTICKS.search(text, pos):
+        start, body = opener.span()
+        width = body - start
+        if width in _INLINE_END:
+            closer = _INLINE_END[width].search(text, body)
+            if closer is None or text[closer.start()] == "\n":
+                # Another-width span can still open between the literal and the paragraph end.
+                stop = closer.start() if closer else len(text)
+                next_opener = _BACKTICKS.search(text, body, stop)
+                pos = next_opener.start() if next_opener else stop
+                yield start, body, pos, pos
+                continue
+        else:
+            closer = next((run for run in _BACKTICKS.finditer(text, body)
+                           if run.end() - run.start() >= width), None)
+        close, pos = closer.span() if closer else (len(text), len(text))
+        yield start, body, close, pos
 
 
 def clip_tail(text: str, limit: int) -> str:
-    """The last ``limit`` characters (at most ``limit`` + 4), cut where Markdown still reads the same.
-
-    A cut close before a line break moves to the line start, so it splits no inline code span
-    or fence marker. When the cut falls inside a fenced block the fence is reopened, and inside
-    an inline span on its line the span is reopened: otherwise a closing marker would open a
-    block of its own and swallow the text after it. Backticks inside closed fences do not count
-    toward the inline span, which matters once whitespace has been collapsed to one line.
-    """
+    """Keep the last limit source characters, allowing four extra characters to reopen code."""
     if len(text) <= limit:
         return text
     cut = len(text) - limit
-    nl = text.find("\n", cut)
-    if nl != -1 and nl + 1 < len(text) and nl - cut < CLIP_LINE_SLACK:
-        cut = nl + 1
-    tail = text[cut:]
-    if text.count(FENCE, 0, cut) % 2:
-        return FENCE + "\n" + tail
-    before = _CLOSED_FENCE.sub("", text[:cut])
-    line = before[before.rfind("\n") + 1:]
-    return "`" + tail if line.count("`") % 2 else tail
+    for start, body, close, end in code_ranges(text):
+        if start >= cut:
+            break
+        if end <= cut:
+            continue
+        if cut >= close:  # only the end of a closing delimiter remains
+            return text[end:]
+        # Keep the original delimiter width. For wide fences pay for the extra
+        # delimiter characters out of the quoted body, never the prose after it.
+        width = body - start
+        if width > limit + 4:
+            return text[end:]
+        opener = text[start:body]
+        if width >= 3:
+            opener += "\n"
+        elif text.startswith("`", max(cut, body)):
+            opener += " "  # do not join a literal backtick to the restored opener
+        cut = max(cut, body, len(text) - limit - 4 + len(opener))
+        return opener + text[cut:] if cut < close else text[end:]
+    return text[cut:]
 
 
 def related_dirs(a: str | None, b: str | None) -> bool:

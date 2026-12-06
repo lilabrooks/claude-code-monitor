@@ -28,7 +28,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 
-from .parse import _INJECTED, ANTECEDENT_KEEP, Call, Dataset, clip_tail, project_matches, related_dirs
+from .parse import _INJECTED, ANTECEDENT_KEEP, Call, Dataset, clip_tail, code_ranges, project_matches, related_dirs
 
 EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 TIERS = ["small", "mid", "top"]
@@ -501,13 +501,22 @@ _OFFER_FILLER = {"now", "then", "also", "just", "for", "you", "please", "right",
 _ASKED = re.compile(r"(want me to|should i|shall i|do you want me to|would you like me to|would you like|"
                     r"ok(ay)? to|want to)$", re.I)  # offers put as a question: what follows is a proposal
 _LEAD_FILLER = re.compile(r"^(?:(?:also|already|just|now|then|please|still)\s+)+", re.I)
-_CODE = re.compile(r"```.*?(?:```|$)|``[^\n]*?``|`[^`\n]*`", re.S)
 
 
 def _mask_code(text: str) -> str:
     """Code spans as placeholders: an offer quoted in code is not made, yet `alpha` and `beta` differ."""
-    names: dict[str, str] = {}
-    return _CODE.sub(lambda m: f" code{names.setdefault(m.group(0).strip(), str(len(names) + 1))} ", text)
+    names = {}
+    parts = []
+    previous = 0
+    for start, body, close, end in code_ranges(text):
+        if close == end and body - start < 3:  # an unmatched inline delimiter is literal
+            continue
+        parts.append(text[previous:start])
+        name = names.setdefault(text[start:end], len(names) + 1)
+        parts.append(f" code{name} ")
+        previous = end
+    parts.append(text[previous:])
+    return "".join(parts)
 
 
 def _offer_object(after: str) -> str:

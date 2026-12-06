@@ -2768,6 +2768,63 @@ class OfferStructureTests(unittest.TestCase):
             with self.subTest(text[:12]):
                 self.assertEqual(clip_tail(text, len(prose)), want)
 
+    def test_clipped_quoted_and_real_offers_reach_the_classifier_intact(self):
+        from ccmonitor.classify import read_offer, route_task
+        # The first fragment fills the parser's 2,000-char tail. The second crop
+        # to 400 in payload_for must still quote the proposal using the right width.
+        quote = " Want me to fix the parser?"
+        for width in (2, 4, 8):
+            mark = "`" * width
+            embedded = "`" * (width - 1)
+            reply = mark + "x" * 2100 + " " + embedded + "literal" + embedded + quote + mark + " Done."
+            with self.subTest(width=width):
+                self.assertEqual(route_task("yes", {}, True, reply).kind, "uncertain")
+                sent, tasks = self._classify(self._ds(reply), AcceptanceRoutingTests._answer)
+                self.assertEqual(tasks[1]["route"], "uncertain")
+                excerpt = next(r["assistant_before"] for r in sent if r["prompt"] == "yes")
+                self.assertIn(quote, excerpt)
+                self.assertTrue(excerpt.startswith(mark))
+                self.assertTrue(excerpt.endswith(mark + " Done."))
+                self.assertEqual(len(excerpt), 402 if width == 2 else 404)
+                self.assertEqual(read_offer(excerpt)[0], "none")
+
+        # The offer sits entirely between the exact cut and the next newline.
+        signoff = "\n\nThanks" + " " * 1965 + "again."
+        reply = "x" * 2100 + ". Want me to fix it?" + signoff
+        self.assertEqual(route_task("yes", {}, True, reply).kind, "accept")
+        sent, tasks = self._classify(self._ds(reply), AcceptanceRoutingTests._answer)
+        self.assertEqual(tasks[1]["route"], "accept")
+        excerpt = next(r["assistant_before"] for r in sent if r["prompt"] == "yes")
+        self.assertIn("Want me to fix it?", excerpt)
+        self.assertLessEqual(len(excerpt), 404)
+
+    def test_unmatched_inline_delimiters_leave_prose_and_other_code_spans_intact(self):
+        for lone, pair in (("`", "``"), ("``", "`")):
+            for separator in (" ", "\n"):
+                start = "The literal delimiter is " + lone + "." + separator
+                with self.subTest(lone=lone, separator=separator):
+                    self.assertEqual(self._loaded_route(start + "I can fix the parser."), "accept")
+                    self.assertEqual(self._loaded_route(start + pair + "I can fix the parser." + pair), "uncertain")
+        self.assertEqual(self._loaded_route("The literal is `.\n````\n` I can deploy?\n````"), "uncertain")
+        self.assertEqual(self._loaded_route("An unclosed fence:\n````\nI can fix the parser."), "uncertain")
+
+    def test_backtick_cut_positions_preserve_prose_and_excerpt_bounds(self):
+        from ccmonitor.classify import read_offer
+        from ccmonitor.parse import clip_tail
+        for width in (1, 2, 3, 4, 8):
+            mark = "`" * width
+            text = mark + "I can deploy changes." + mark + " I can fix the parser."
+            close = text.index(mark, width)
+            # Cut through either delimiter or the body. Only the unquoted offer
+            # can count, including when a long reopening delimiter consumes budget.
+            for cut in range(close + width + 1):
+                with self.subTest(width=width, cut=cut):
+                    limit = len(text) - cut
+                    excerpt = clip_tail(text, limit)
+                    self.assertLessEqual(len(excerpt), limit + 4)
+                    self.assertTrue(excerpt.endswith(" I can fix the parser."))
+                    self.assertEqual(read_offer(excerpt)[0], "action")
+
     def test_cues_sign_offs_code_and_unfamiliar_verbs(self):
         from ccmonitor.classify import route_task
         cases = {

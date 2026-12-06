@@ -22,7 +22,7 @@ Each model request includes the classification instructions, answer schema, and 
 |---|---|
 | `prompt` | Up to 1,200 characters of the cleaned request, keeping the start and end of long prompts. |
 | `previous_prompt` | Up to the first 200 characters of the eligible previous user prompt. |
-| `assistant_before` | For requests of 40 words or fewer, up to 400 characters from the end of the eligible preceding assistant reply after collapsing whitespace. The monitor can add up to four Markdown delimiter characters, including a newline, for a maximum field length of 404. |
+| `assistant_before` | For requests of 40 words or fewer, up to 400 characters from the end of the eligible preceding assistant reply after collapsing whitespace. When the cut crosses backtick-quoted code, the monitor restores its delimiter. Wider delimiters consume part of the quoted excerpt. The field is at most 404 characters, including delimiters. |
 | `omitted` | Names of context fields withheld by the monitor: outside `--project`, from another directory, because resumed copies disagree about the prompt text, or beyond a context bound (project change, compaction, interrupt, broken or disputed parent link). |
 
 The payload has no separate fields for project paths, session IDs, raw tool results, images, or token counts. **Anything quoted in the excerpts can leave the machine**, including pasted code, secrets, paths, or tool output. The monitor does not redact secrets. `--project` tests each excerpt's source directory. Date filters select usage by call time, so an eligible earlier request or reply can still supply context for an in-window task. [Payload construction](../ccmonitor/llm_classify.py) · [Task and context selection](../ccmonitor/classify.py)
