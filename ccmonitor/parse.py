@@ -420,6 +420,27 @@ def _context(links: dict, texts: dict, chain: str, start: str | None, cwd0: str 
     return None, frags or [], "start of session"
 
 
+def _prompt_ancestry(chain: str, recs: dict[str, Link], children: dict) -> dict:
+    """Index each record's subtree interval and number of human prompts on its parent path.
+
+    A missing parent starts a new tree. A parent cycle has no root, so its records and
+    their descendants have no entry. Either endpoint in such a component rules out a merge.
+    """
+    subtrees = {}
+    order = 0
+    stack = [(u, 0, None) for u, rec in recs.items() if rec.parent not in recs]
+    while stack:
+        u, humans, entered = stack.pop()
+        if entered is not None:
+            subtrees[u] = (entered, order, humans)
+            continue
+        humans += recs[u].human
+        stack.append((u, humans, order))  # close the interval after visiting all descendants
+        order += 1
+        stack.extend((kid, humans, None) for kid in children.get((chain, u), ()))
+    return subtrees
+
+
 def _settle_queued(events: list, links: dict, rec_ts: dict) -> tuple[list, dict]:
     """One event per prompt record, queued deliveries dated, mirrored copies mapped.
 
@@ -482,10 +503,22 @@ def _settle_queued(events: list, links: dict, rec_ts: dict) -> tuple[list, dict]
             todo.extend(children.get((chain, c), []))
         return False
 
-    def between(chain: str, start, end, ends: set) -> bool:
-        """Another prompt strictly between ``start`` and ``end``."""
+    ancestry: dict = {}  # build once, only for chains with a candidate mirror
+
+    def between(chain: str, start, end, queued_uuid: str, mirror_uuid: str) -> bool:
+        """Another prompt between the records by time or recorded parentage."""
         lo, hi = min(start, end), max(start, end)
-        return any(lo < t < hi for t, x in prompt_times[chain] if x not in ends)
+        if any(lo < t < hi for t, u in prompt_times[chain] if u not in (queued_uuid, mirror_uuid)):
+            return True
+        if chain not in ancestry:
+            ancestry[chain] = _prompt_ancestry(chain, links[chain], children)
+        first, last = ancestry[chain].get(queued_uuid), ancestry[chain].get(mirror_uuid)
+        if first is None or last is None:
+            return True  # cyclic ancestry
+        if first[0] > last[0]:
+            first, last = last, first
+        # In the same subtree the deeper endpoint adds one human. Any more are intervening prompts.
+        return last[0] < first[1] and last[2] - first[2] > 1
 
     for e in unique:
         if e.kind != "prompt" or not e.detail.get("queued"):
@@ -499,7 +532,7 @@ def _settle_queued(events: list, links: dict, rec_ts: dict) -> tuple[list, dict]
             same = [c for c in kids if (e.chain, c) in ordinary and ordinary[(e.chain, c)].detail.get("text")
                     == e.detail["text"]]
             mirror = same[0] if len(same) == 1 and not responded(e.chain, u, same[0]) else None
-        if mirror and between(e.chain, e.detail["enqueued_at"], ordinary[(e.chain, mirror)].ts, {u, mirror}):
+        if mirror and between(e.chain, e.detail["enqueued_at"], ordinary[(e.chain, mirror)].ts, u, mirror):
             mirror = None  # a request came in between: the later record is a new prompt, not this one
         if mirror:
             alias[(e.chain, u)] = mirror

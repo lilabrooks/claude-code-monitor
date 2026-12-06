@@ -2500,6 +2500,47 @@ class MirrorTraversalTests(unittest.TestCase):
         self.assertEqual(self._owners(ds), ({"m": "A", "qm": "H"}, []))
         self.assertEqual(self._graph(ds)[1], {"A": None, "H": "A"})
 
+    def test_linked_intervening_prompt_at_either_mirror_timestamp(self):
+        for tied in (1, 4):
+            with self.subTest(tied=tied):
+                lines = [_h(0, "Review examples", "A"),
+                         _delivered(_t(1), "Rename example", "Q", "A", source="H"),
+                         _h(tied, "Inspect references", "B", "Q"), _m(tied, "result", "B"),
+                         _h(4, "Rename example", "H", "result"), _m(5, "next", "H")]
+                ds = load(Fixture(lines).root)
+                plans, parents = self._graph(ds)
+                self.assertEqual(parents, {"A": None, "Q": "A", "B": "Q", "H": "B"})
+                payloads = {i.task_id: i.payload for i in llm_classify.select_items(ds, "x")[0]}
+                self.assertEqual(payloads[task_id(plans["B"].task)]["previous_prompt"], "Rename example")
+                self.assertEqual(payloads[task_id(plans["H"].task)]["previous_prompt"], "Inspect references")
+                self.assertEqual(self._owners(ds), ({"result": "B", "next": "H"}, []))
+
+    def test_tied_prompt_on_a_sibling_branch_allows_the_named_mirror(self):
+        lines = [_h(0, "Review examples", "A"), _h(1, "Inspect references", "B", "A"),
+                 _delivered(_t(1), "Rename example", "Q", "A", source="H"),
+                 _m(2, "work", "Q"), _h(4, "Rename example", "H", "work"), _m(5, "next", "H")]
+        ds = load(Fixture(lines).root)
+        self.assertEqual(self._graph(ds)[1], {"A": None, "B": "A", "H": "A"})
+        self.assertEqual(self._owners(ds), ({"work": "H", "next": "H"}, []))
+
+    def test_queued_copy_below_its_named_record_preserves_a_tied_intervening_prompt(self):
+        lines = [_h(1, "Rename example", "H"), _h(4, "Inspect references", "B", "H"),
+                 _delivered(_t(4), "Rename example", "Q", "B", source="H"), _m(5, "result", "Q")]
+        ds = load(Fixture(lines).root)
+        plans, parents = self._graph(ds)
+        self.assertEqual(parents, {"H": None, "B": "H", "Q": "B"})
+        payloads = {i.task_id: i.payload for i in llm_classify.select_items(ds, "x")[0]}
+        self.assertEqual(payloads[task_id(plans["Q"].task)]["previous_prompt"], "Inspect references")
+        self.assertEqual(self._owners(ds), ({"result": "Q"}, []))
+
+    def test_named_mirror_with_cyclic_ancestry_stays_separate(self):
+        lines = [_delivered(_t(1), "Rename example", "Q", "H", source="H"),
+                 _h(1, "Inspect references", "B", "Q"), _h(1, "Rename example", "H", "B"),
+                 _m(2, "under-q", "Q"), _m(3, "under-h", "H")]
+        ds = load(Fixture(lines).root)
+        self.assertEqual({e.detail["uuid"] for e in ds.events if e.kind == "prompt"}, {"Q", "B", "H"})
+        self.assertEqual(self._owners(ds), ({"under-q": "Q", "under-h": "H"}, []))
+
     def test_response_through_an_attachment_keeps_the_queued_request_separate(self):
         aux = {"type": "attachment", "attachment": {"type": "misc"}, "timestamp": _t(3), "uuid": "middle",
                "parentUuid": "Q", "sessionId": "s1", "cwd": WORK}
