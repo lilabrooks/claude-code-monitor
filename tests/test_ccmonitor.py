@@ -710,6 +710,9 @@ class LLMClassifyTests(unittest.TestCase):
         # second run: everything from cache, no new calls
         res2 = llm_classify.run(self.ds, be, self.cache)
         self.assertEqual((res2.cached, res2.requests, len(self.calls)), (2, 0, 1))
+        preview = llm_classify.run(self.ds, be, self.cache, dry_run=True)
+        self.assertEqual((preview.sent, preview.cached, preview.classifier_usage["estimated_output_tokens"]), (0, 2, 0))
+        self.assertEqual(len(self.calls), 1)
 
     def test_failed_batch_falls_back_to_heuristic(self):
         be = llm_classify.ClaudeCLIBackend("haiku", runner=lambda *a, **k: FakeProc("", 1, "AccessDenied"))
@@ -734,6 +737,35 @@ class LLMClassifyTests(unittest.TestCase):
         res = llm_classify.run(self.ds, be, self.cache, dry_run=True)
         self.assertEqual((res.sent, res.requests, len(self.calls)), (2, 1, 0))
         self.assertGreater(res.classifier_usage["estimated_input_tokens"], 0)
+
+    def test_dry_run_groups_only_selected_uncached_tasks(self):
+        be = llm_classify.ClaudeCLIBackend("haiku", runner=self._runner(lambda r: {}))
+        for limit, batch_size, tasks, requests in [(0, 25, 0, 0), (1, 25, 1, 1),
+                                                   (None, 2, 2, 1), (None, 1, 2, 2)]:
+            with self.subTest(limit=limit, batch_size=batch_size):
+                res = llm_classify.run(self.ds, be, self.cache, batch_size=batch_size, limit=limit, dry_run=True)
+                usage = res.classifier_usage
+                self.assertEqual((res.sent, res.requests), (tasks, requests))
+                self.assertEqual(usage["estimated_output_tokens"], 96 * tasks + 184 * requests)
+                self.assertEqual(usage["estimated_cli_input_tokens"], 7000 * requests)
+                self.assertEqual(usage["estimated_input_tokens"],
+                                 usage["estimated_payload_input_tokens"] + usage["estimated_cli_input_tokens"])
+        self.assertFalse(self.calls)
+
+    def test_output_estimate_discloses_reference_and_fallback(self):
+        item = llm_classify.Item("synthetic", "key", {})
+        for be, count, expected, description in [
+            (llm_classify.ClaudeCLIBackend("claude-haiku-5-5"), 16, 1720, "Pro CLI reference"),
+            (llm_classify.ClaudeCLIBackend("haiku"), 17, 1816, "Uncalibrated extrapolation"),
+            (llm_classify.BedrockBackend(), 25, 2100, "Uncalibrated fallback"),
+            (llm_classify.ClaudeCLIBackend("sonnet"), 2, 168, "Uncalibrated fallback"),
+            (llm_classify.ClaudeCLIBackend("haiku", effort="high"), 2, 168, "Uncalibrated fallback"),
+            (llm_classify.ClaudeCLIBackend("haiku", bare=True), 1, 84, "Uncalibrated fallback"),
+        ]:
+            with self.subTest(backend=be.name, model=be.model, tasks=count):
+                tokens, basis = llm_classify.estimate_output_tokens(be, [[item] * count])
+                self.assertEqual(tokens, expected)
+                self.assertIn(description, basis)
 
     def test_bedrock_backend_request_shape(self):
         seen = {}

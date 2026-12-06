@@ -135,6 +135,7 @@ class Result:
     failed: int = 0
     requests: int = 0
     classifier_usage: Counter = field(default_factory=Counter)
+    output_estimate_basis: str = ""  # dry runs only
     models_used: Counter = field(default_factory=Counter)
     errors: list = field(default_factory=list)
 
@@ -234,6 +235,30 @@ OUTPUT_TOKENS_PER_REQUEST = 2_100
 def estimate_input_tokens(batch: list[Item]) -> int:
     """Payload only: system prompt + schema + tasks, at 4 characters per token."""
     return (len(SYSTEM) + len(json.dumps(SCHEMA)) + len(user_message(batch))) // 4
+
+
+def estimate_output_tokens(backend, batches: list[list[Item]]) -> tuple[int, str]:
+    """Planning estimate for uncached tasks, including any output thinking tokens."""
+    requests = len(batches)
+    tasks = sum(len(batch) for batch in batches)
+    if not tasks:
+        return 0, "No requests planned."
+
+    if (backend.name == "claude-cli" and backend.model in ("haiku", "claude-haiku-5-5")
+            and backend.effort == "low" and not backend.bare and PROMPT_VERSION == "v5"):
+        # Fit on 12 random-packet batches from the matching prompt in #30.
+        # The local CLI login and the version behind an alias are unknown offline.
+        per_task, per_request = 96, 184
+        basis = ("Claude Pro CLI reference for claude-haiku-5-5 at low effort: "
+                 f"{per_task} tokens/task + {per_request} tokens/request. Local route and resolved model unverified.")
+        if any(len(batch) > 16 for batch in batches):
+            basis += " Uncalibrated extrapolation above 16 tasks/request."
+        return per_task * tasks + per_request * requests, basis
+
+    # Historical 2,100-token allowance at batch size 25, expressed per task so
+    # regrouping a fixed population doesn't change its estimated output.
+    per_task = OUTPUT_TOKENS_PER_REQUEST // 25
+    return tasks * per_task, f"Uncalibrated fallback: {per_task} tokens/task."
 
 
 # ---------------- backends ----------------
@@ -483,7 +508,10 @@ def run(ds: Dataset, backend, cache_path: Path, batch_size: int = 25, limit: int
         payload = sum(estimate_input_tokens(b) for b in batches)
         overhead = CLI_OVERHEAD_INPUT_TOKENS * len(batches) if backend.name == "claude-cli" else 0
         res.classifier_usage["estimated_input_tokens"] = payload + overhead
-        res.classifier_usage["estimated_output_tokens"] = OUTPUT_TOKENS_PER_REQUEST * len(batches)
+        res.classifier_usage["estimated_payload_input_tokens"] = payload
+        res.classifier_usage["estimated_cli_input_tokens"] = overhead
+        output_tokens, res.output_estimate_basis = estimate_output_tokens(backend, batches)
+        res.classifier_usage["estimated_output_tokens"] = output_tokens
         return res
 
     # Take the snapshot before any request starts. Independent retries of the same
