@@ -72,11 +72,17 @@ The same 48 random tasks and 42 targeted follow-ups were each classified three w
 | Follow-ups (42) | Revised Haiku | 35 | 28 | 30 | 6 |
 | Follow-ups (42) | Revised Sonnet | 29 | 25 | 27 | 8 |
 
-Revising the Haiku prompt corrected seven random-task verdicts and lost two. On follow-ups it corrected one and lost two. Revised Haiku correctly left scope unknown on zero of the six follow-ups where the reviewer could identify the class but lacked evidence for scope. Sonnet produced more wrong actionable flags in both cohorts. These results support keeping the current defaults while testing scope on fresh labels.
+Revising the Haiku prompt corrected seven random-task verdicts and lost two. On follow-ups it corrected one and lost two. Revised Haiku correctly left scope unknown on zero of the six follow-ups where the reviewer could identify the class but lacked evidence for scope. Sonnet produced more wrong actionable flags in both cohorts.
 
 The 78 requests used **287,597 tokens** against a planning estimate of 830,250. The CLI reported 156 uncached input tokens, 133,403 cache-write tokens, 115,097 cache-read tokens and 38,941 output tokens, including both failures. The subscription's dollar charge and quota deduction per run were unavailable. The CLI's terminal structured-output event required a receipt-parser correction before gold scoring. The frozen requests, served models and settings stayed the same.
 
 One reviewer supplied the blind labels and also wrote the revised prompt. Twenty-five of the 27 follow-up sessions contained a different task from an earlier review. Four frozen follow-ups now have a different route or excerpt. On the 38 unchanged inputs, verdict matches were 28 for v4 Haiku, 27 for revised Haiku and 25 for revised Sonnet. This comparison measures frozen-policy agreement on these two samples through one access route. Confidence calibration and repeatability remain open questions. [Aggregate metrics and evaluation details](https://github.com/lilabrooks/claude-code-monitor/issues/30)
+
+### Current Haiku scope and review-queue results
+
+On 12 fresh random development tasks, the production v5 Haiku prompt matched 11 task types and 4 scopes. All eight scope errors were medium requests labeled large. Correcting only scope left all eight verdicts right-sized at the observed model and effort. None of the 12 tasks warranted a flag, so queue recall remains unmeasured on this sample. On one separately selected follow-up, Haiku matched the task type and correctly returned unknown scope. [Development baseline and scope replay](https://github.com/lilabrooks/claude-code-monitor/issues/34)
+
+A separate offline replay used the earlier 48 random tasks and 42 targeted follow-ups to test when a second pass with Sonnet would help. The rule selected accepted or uncertain follow-ups and tasks where production Haiku returned an unknown label or class confidence below 0.5. Using the saved Sonnet answers with the revised prompt added two false flags in each cohort. It recovered one missed flag on the random tasks and none on the follow-ups. These results support keeping Haiku as the optional first pass and deferring automatic escalation to Sonnet. [Escalation replay](https://github.com/lilabrooks/claude-code-monitor/issues/36)
 
 ### Default heuristic against the same frozen labels
 
