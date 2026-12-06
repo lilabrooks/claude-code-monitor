@@ -11,6 +11,10 @@ license = "MIT"
 license-files = ["LICENSE"]
 requires-python = ">=3.11"
 
+[project.urls]
+Repository = "https://github.com/lilabrooks/claude-code-monitor"
+Demo = "https://lilabrooks.github.io/claude-code-monitor/"
+
 [project.scripts]
 ccmonitor = "ccmonitor.__main__:main"
 
