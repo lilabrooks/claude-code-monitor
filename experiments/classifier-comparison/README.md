@@ -37,19 +37,26 @@ python3 -B experiments/classifier-comparison/compare.py "$EVAL_DIR/paired-blind-
 python3 -B experiments/classifier-comparison/compare.py "$EVAL_DIR/paired-blind-v1" archive "$V4_CACHE"
 ```
 
-The last command is a descriptive historical baseline.
+The last command is a descriptive historical baseline. The CLI run had different batching and provider conditions. Its answers cannot substitute for the matched v4 Haiku arm. The score uses the archived task's observed model and effort, a frozen lookup table of the local policy outcomes, and the original confidence threshold of 0.5 for queue flags.
 
-To score the default heuristic against the same gold labels, scan every session without a date filter and pass the scan's `tasks.json`. The command refuses rows labeled by a model, rows inherited from one, and gold tasks absent from the scan. Its output includes the `tasks.json` digest and the label sources it scored.
+After Claude's fixes, rerun the input check. Inspect any changed IDs locally for route, ownership, excerpt and project eligibility. Keep the archived pilot as historical evidence. For a deployment comparison, make a new version for the same selected IDs, with corrected inputs and actual configuration. Reblind changed excerpts before opening predictions, keep all eligible rows paired, report tasks that left the inference population separately, and report the denominator. Never substitute a new task for one that became inherited or ineligible. Explicitly check data approval before ever submitting personal-account excerpts to a work account.
+
+## Default heuristic
+
+To score the default heuristic against the same gold labels, scan every session without a date filter and pass the scan's `tasks.json`:
 
 ```sh
 python3 -B -m ccmonitor --no-config --classifier heuristic --out "$HEURISTIC_OUT"
 python3 -B experiments/classifier-comparison/compare.py "$EVAL_DIR/paired-blind-v1" heuristic "$HEURISTIC_OUT/tasks.json"
 python3 -B experiments/classifier-comparison/compare.py "$EVAL_DIR/followups-blind-v1" heuristic "$HEURISTIC_OUT/tasks.json"
+python3 -B experiments/classifier-comparison/compare.py "$EVAL_DIR/followups-blind-v1" heuristic "$HEURISTIC_OUT/tasks.json" --exclude F01,F18,F37,F39
 ```
 
-The heuristic reads the current transcripts, so a parser change can move its labels without changing the frozen excerpts. Run `check-current-inputs` alongside it and report changed IDs. Keep `$HEURISTIC_OUT` outside the checkout; its `tasks.json` holds request text. The CLI run had different batching and provider conditions. Its answers cannot substitute for the matched v4 Haiku arm. The score uses the archived task's observed model and effort, a frozen lookup table of the local policy outcomes, and the original confidence threshold of 0.5 for queue flags.
+The output holds two scores against the reviewer's frozen-policy flags. `frozen_policy` maps the heuristic's class and exported size through each task's frozen policy table, like a model arm; it is the classifier benchmark. Its `scope_match` compares the heuristic's size, which is mostly derived from activity, with the reviewer's request scope. `dashboard_flags` counts the exported verdicts that are exactly `over-provisioned`, which is what the review queue lists after the footprint relax-only rule and the confidence threshold. Do not report `frozen_policy` verdict agreement as dashboard accuracy. `--exclude` drops the listed aliases from both scores; use it for the IDs `check-current-inputs` reports as changed, and report both denominators.
 
-After Claude's fixes, rerun the input check. Inspect any changed IDs locally for route, ownership, excerpt and project eligibility. Keep the archived pilot as historical evidence. For a deployment comparison, make a new version for the same selected IDs, with corrected inputs and actual configuration. Reblind changed excerpts before opening predictions, keep all eligible rows paired, report tasks that left the inference population separately, and report the denominator. Never substitute a new task for one that became inherited or ineligible. Explicitly check data approval before ever submitting personal-account excerpts to a work account.
+The command refuses a scan it cannot attribute to the heuristic. It rejects duplicate task IDs, gold tasks missing from the scan, inherited parents missing from it (as in a date-filtered export), cycles in `inherited_from` links, inherited links whose recorded parent source does not match the parent row, and any root label outside `heuristic`, `heuristic (offered action)` and `heuristic (action unknown)`. Model answers, `omitted` rows and `classifier failed` fallbacks are refused. When a `usage.json` sits beside `tasks.json`, the classifier it records must be `heuristic`. Without one, the output says the backend was not checked: the result then rests on row sources, which the current code marks on every model answer and fallback but which cannot reveal an edited file. The output also includes the `tasks.json` digest, label sources and size sources for the scored aliases.
+
+The heuristic reads the current transcripts, so a parser change can move its labels without changing the frozen excerpts. Keep `$HEURISTIC_OUT` outside the checkout; its `tasks.json` holds request text.
 
 ## Future matched run
 

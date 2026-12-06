@@ -115,25 +115,102 @@ def score(labels, meta, answers):
     return dict(counts), bits
 
 
+# Sources the default heuristic writes in classify.fit_report. A model run adds "backend:model"
+# sources and marks failed-request fallbacks with "classifier failed"; neither is a heuristic answer.
+HEURISTIC_SOURCES = {"heuristic", "heuristic (offered action)", "heuristic (action unknown)"}
+INHERITED_SOURCES = {"inherited", "inherited (uncertain)"}
+
+
+def scan_backend(tasks_path):
+    """The classifier recorded in a companion usage.json, or None when there is none to read."""
+    usage = tasks_path.parent / "usage.json"
+    if not usage.exists():
+        return None
+    fit = [f for f in read(usage).get("findings", []) if f.get("id") == "task_fit"]
+    if len(fit) != 1 or not isinstance(fit[0].get("classifier"), dict):
+        raise ValueError(f"No classifier record in {usage}")
+    return fit[0]["classifier"].get("classifier")
+
+
+def _check_provenance(rows, row, alias):
+    """Walk inherited_from links, then require inherited links ending at a heuristic answer."""
+    chain, seen = [row], {row["id"]}
+    while chain[-1].get("inherited_from"):
+        pid = chain[-1]["inherited_from"].get("task")
+        if pid in seen:
+            raise ValueError(f"Cycle in inherited_from links: {alias}")
+        if pid not in rows:
+            raise ValueError(f"Parent missing from the scan (date-filtered export?): {alias}")
+        seen.add(pid)
+        chain.append(rows[pid])
+    for child, parent in zip(chain, chain[1:]):
+        if child["source"] not in INHERITED_SOURCES or child["inherited_from"].get("source") != parent["source"]:
+            raise ValueError(f"Invalid inherited link ({child['source']}): {alias}")
+    if chain[-1]["source"] not in HEURISTIC_SOURCES:
+        raise ValueError(f"Not a heuristic label ({chain[-1]['source']}): {alias}")
+
+
 def heuristic_answers(tasks_path, meta):
-    """Map each gold task to its row in a local heuristic scan's tasks.json."""
-    rows = {r["id"]: r for r in read(tasks_path)}
-    answers, sources = {}, Counter()
+    """Map each gold task to its row in a local heuristic scan's tasks.json.
+
+    Returns per-alias answers for the frozen-policy score, dashboard flags, and (label source,
+    size source), plus the backend recorded in usage.json (None when absent: row provenance only).
+    """
+    backend = scan_backend(tasks_path)
+    if backend is not None and backend != "heuristic":
+        raise ValueError(f"Scan used classifier {backend!r}, not the heuristic")
+    rows = {}
+    for r in read(tasks_path):
+        if r["id"] in rows:
+            raise ValueError(f"Duplicate task ID in {tasks_path}")
+        rows[r["id"]] = r
+    answers, flags, origins = {}, {}, {}
     for i, entry in meta.items():
         row = rows.get(entry["source"])
         if row is None:
             raise ValueError(f"Task missing from {tasks_path}: {i}")
-        origin, seen = row, set()
-        while origin["inherited_from"] and origin["id"] not in seen:
-            seen.add(origin["id"])
-            origin = rows.get(origin["inherited_from"]["task"], {"source": "missing parent",
-                                                                  "inherited_from": None, "id": None})
-        if not origin["source"].startswith("heuristic"):
-            raise ValueError(f"Not a heuristic label ({origin['source']}): {i}")
-        sources[row["source"]] += 1
+        _check_provenance(rows, row, i)
+        origins[i] = (row["source"], row["size_source"])
         answers[i] = {"class": row["class"], "confidence": row["confidence"],
                       "scope": row["size"] if row["size"] in ("small", "medium", "large") else "unknown"}
-    return answers, dict(sources)
+        # The dashboard queues exactly this verdict (ccmonitor/dashboard.py, _task_row). It already
+        # applies the footprint relax-only rule and appends "(low confidence)" below the threshold.
+        flags[i] = row["verdict"] == "over-provisioned"
+    return answers, flags, origins, backend
+
+
+def dashboard_flag_score(labels, meta, flags):
+    """Exported dashboard flags against the reviewer's frozen-policy over-provisioned verdicts."""
+    counts = Counter(true_positive=0, false_positive=0, false_negative=0)
+    for i, ref in labels.items():
+        gold = meta[i]["policy"][ref["class"]][ref["scope"]] == "over-provisioned"
+        counts["true_positive"] += flags[i] and gold
+        counts["false_positive"] += flags[i] and not gold
+        counts["false_negative"] += gold and not flags[i]
+    return dict(counts)
+
+
+def heuristic_report(tasks_path, meta, labels, exclude=()):
+    unknown = set(exclude) - set(labels)
+    if unknown:
+        raise ValueError(f"Unknown alias to exclude: {', '.join(sorted(unknown))}")
+    answers, flags, origins, backend = heuristic_answers(tasks_path, meta)
+    kept = {i: r for i, r in labels.items() if i not in exclude}
+    return {
+        "tasks_sha256": digest(tasks_path.read_bytes()),
+        "classifier_backend": backend or "not checked: no usage.json beside tasks.json; row provenance only",
+        "excluded": sorted(exclude),
+        "label_sources": dict(Counter(origins[i][0] for i in kept)),
+        "size_sources": dict(Counter(origins[i][1] for i in kept)),
+        "frozen_policy": {
+            "note": ("predicted class and exported size mapped through each task's frozen policy table; "
+                     "comparable with model arms, not what the dashboard shows. scope_match compares the "
+                     "heuristic's exported size, mostly footprint-derived, with the reviewer's request scope."),
+            **score(kept, meta, {i: answers[i] for i in kept})[0]},
+        "dashboard_flags": {
+            "note": "the exported verdict the review queue uses, against the reviewer's frozen-policy flags",
+            **dashboard_flag_score(kept, meta, flags)},
+    }
 
 
 def compare(root, m, meta, labels, results, config):
@@ -207,6 +284,7 @@ if __name__ == "__main__":
     run.add_argument("results",type=Path)
     heur = sub.add_parser("heuristic")
     heur.add_argument("tasks",type=Path)
+    heur.add_argument("--exclude", default="", help="comma-separated aliases, e.g. changed inputs")
     args = parser.parse_args()
     m, meta, labels = packet(args.root)
     if args.command == "verify":
@@ -231,8 +309,7 @@ if __name__ == "__main__":
         body, fingerprint = spec(args.root, m, args.arm, b, args.model)
         print(json.dumps({"request_sha256":fingerprint,"body":body},ensure_ascii=False))
     elif args.command == "heuristic":
-        answers, sources = heuristic_answers(args.tasks, meta)
-        print(json.dumps({"tasks_sha256": digest(args.tasks.read_bytes()), "label_sources": sources,
-                          **score(labels, meta, answers)[0]}, indent=2))
+        exclude = [a for a in args.exclude.split(",") if a]
+        print(json.dumps(heuristic_report(args.tasks, meta, labels, exclude), indent=2))
     else:
         print(json.dumps(compare(args.root,m,meta,labels,args.results,args.models),indent=2))

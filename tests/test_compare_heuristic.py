@@ -1,0 +1,217 @@
+"""Offline tests for `compare.py heuristic` on a synthetic frozen packet. No transcripts, no inference."""
+import csv
+import hashlib
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+from ccmonitor.classify import POLICY, SIZES, verdict_for_size
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "experiments/classifier-comparison/compare.py"
+sys.path.insert(0, str(SCRIPT.parent))
+import compare  # noqa: E402
+
+MODEL, EFFORT = "claude-opus-5-5", "max"
+
+
+def policy_table():
+    table = {c: {s: verdict_for_size(c, MODEL, EFFORT, s)[0] for s in [*SIZES, "unknown"]} for c in POLICY}
+    table["unknown"] = dict.fromkeys([*SIZES, "unknown"], "unassessed (action unknown)")
+    return table
+
+
+def row(tid, cls, size, verdict, source="heuristic", confidence=1.0, parent=None, size_source="footprint"):
+    return {"id": tid, "class": cls, "size": size, "size_source": size_source, "confidence": confidence,
+            "source": source, "inherited_from": parent, "verdict": verdict}
+
+
+def link(parent_row):
+    return {"task": parent_row["id"], "source": parent_row["source"], "size_source": parent_row["size_source"]}
+
+
+# Gold: (alias, task id, reviewer class, reviewer scope)
+GOLD = [("A1", "s@1", "architecture", "small"),    # frozen over-provisioned
+        ("A2", "s@2", "architecture", "medium"),   # frozen right-sized
+        ("A3", "s@3", "chore", "small"),           # frozen over-provisioned
+        ("A4", "s@4", "unknown", "unknown")]       # abstention
+PARENT = row("s@0", "chore", "medium", "over-provisioned")
+
+
+def good_rows():
+    return [
+        PARENT,
+        # The frozen policy flags a small architecture task under Opus/max; the exported verdict relaxes a
+        # footprint size to the medium bound and does not (the B04 shape).
+        row("s@1", "architecture", "small", "right-sized"),
+        # The exported verdict flags where the frozen table, for the same class and size, does not.
+        row("s@2", "architecture", "medium", "over-provisioned"),
+        row("s@3", "chore", "small", "over-provisioned", source="inherited (uncertain)", confidence=0.3,
+            parent=link(PARENT)),
+        row("s@4", "unknown", "unknown", "unassessed (action unknown)", source="heuristic (action unknown)",
+            confidence=0.0, size_source="unknown"),
+    ]
+
+
+class Packet:
+    def __init__(self, test, rows, usage=None, gold=GOLD):
+        tmp = tempfile.TemporaryDirectory()
+        test.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "packet"
+        for sub in ("review", "sealed"):
+            (self.root / sub).mkdir(parents=True)
+        table = policy_table()
+        meta = {a: {"source": t, "key": f"k{a}", "route": "direct", "policy": table} for a, t, _, _ in gold}
+        (self.root / "sealed/metadata.json").write_text(json.dumps(meta))
+        with (self.root / "review/labels.csv").open("w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["id", "class", "scope"])
+            w.writerows((a, c, s) for a, _, c, s in gold)
+        labels = (self.root / "review/labels.csv").read_bytes()
+        (self.root / "sealed/labels.sha256").write_text(hashlib.sha256(labels).hexdigest())
+        manifest = {"tasks": len(gold), "batches": [{"file": "batch-01.txt", "ids": [a for a, *_ in gold]}],
+                    "sha256": {"sealed/metadata.json": hashlib.sha256(
+                        (self.root / "sealed/metadata.json").read_bytes()).hexdigest()}}
+        (self.root / "manifest.json").write_text(json.dumps(manifest))
+        self.scan = Path(tmp.name) / "scan"
+        self.scan.mkdir()
+        self.tasks = self.scan / "tasks.json"
+        self.tasks.write_text(json.dumps(rows))
+        if usage is not None:
+            (self.scan / "usage.json").write_text(json.dumps(usage))
+
+    def report(self, exclude=()):
+        _, meta, labels = compare.packet(self.root)
+        return compare.heuristic_report(self.tasks, meta, labels, exclude)
+
+
+def usage_for(backend):
+    return {"findings": [{"id": "task_fit", "classifier": {"classifier": backend}}]}
+
+
+class HeuristicScoreTests(unittest.TestCase):
+    def test_policy_preconditions(self):
+        table = policy_table()
+        self.assertEqual(table["architecture"]["small"], "over-provisioned")
+        self.assertEqual(table["architecture"]["medium"], "right-sized")
+        self.assertEqual(table["chore"]["small"], "over-provisioned")
+        self.assertEqual(verdict_for_size("architecture", MODEL, EFFORT, "small", relax_only=True)[0],
+                         "right-sized")
+
+    def test_frozen_policy_and_dashboard_flags_are_scored_separately(self):
+        report = Packet(self, good_rows()).report()
+        frozen, dash = report["frozen_policy"], report["dashboard_flags"]
+        # Frozen: A1 flagged (correct). A2 is right-sized in the table. A3's confidence is below 0.5.
+        self.assertEqual((frozen["over_queue_true_positive"], frozen["over_queue_false_positive"],
+                          frozen["over_queue_false_negative"]), (1, 0, 1))
+        # Dashboard: A1 not flagged, A2 flagged, A3 flagged by its exported verdict.
+        self.assertEqual((dash["true_positive"], dash["false_positive"], dash["false_negative"]), (1, 1, 1))
+        self.assertEqual(frozen["verdict_match"], 4)
+        self.assertEqual(frozen["verdict_abstained"], 1)
+
+    def test_inherited_row_and_unknown_abstention_are_scored(self):
+        report = Packet(self, good_rows()).report()
+        self.assertEqual(report["label_sources"], {"heuristic": 2, "inherited (uncertain)": 1,
+                                                   "heuristic (action unknown)": 1})
+        self.assertEqual(report["size_sources"], {"footprint": 3, "unknown": 1})
+        self.assertEqual(report["frozen_policy"]["answered"], 4)
+        self.assertEqual(report["frozen_policy"]["class_match"], 4)
+
+    def test_exclude_scores_the_remaining_aliases_only(self):
+        report = Packet(self, good_rows()).report(exclude=["A2"])
+        self.assertEqual(report["frozen_policy"]["tasks"], 3)
+        self.assertEqual(report["dashboard_flags"]["false_positive"], 0)
+        self.assertEqual(report["label_sources"], {"heuristic": 1, "inherited (uncertain)": 1,
+                                                   "heuristic (action unknown)": 1})
+        with self.assertRaisesRegex(ValueError, "Unknown alias"):
+            Packet(self, good_rows()).report(exclude=["Z9"])
+
+    def test_duplicate_task_ids_fail_in_either_order(self):
+        a = row("s@1", "architecture", "small", "right-sized")
+        b = row("s@1", "chore", "small", "over-provisioned")
+        for order in ([a, b], [b, a]):
+            with self.subTest(first=order[0]["class"]):
+                rows = [r for r in good_rows() if r["id"] != "s@1"] + order
+                with self.assertRaisesRegex(ValueError, "Duplicate task ID"):
+                    Packet(self, rows).report()
+
+    def test_non_heuristic_sources_are_refused(self):
+        not_heuristic, bad_link = r"Not a heuristic label", r"Invalid inherited link"
+        bad = {
+            "direct model": (lambda rs: rs[1].update(source="bedrock:model"), not_heuristic),
+            "omitted": (lambda rs: rs[1].update(source="omitted"), not_heuristic),
+            "failed fallback": (lambda rs: rs[1].update(source="heuristic (classifier failed)"), not_heuristic),
+            "failed offered action": (
+                lambda rs: rs[1].update(source="heuristic (offered action; classifier failed)"), not_heuristic),
+            "arbitrary heuristic prefix": (lambda rs: rs[1].update(source="heuristic v2"), not_heuristic),
+            "inherited model root": (lambda rs: (rs[0].update(source="claude-cli:model"),
+                                                 rs[3]["inherited_from"].update(source="claude-cli:model")),
+                                     not_heuristic),
+            "inherited failed fallback": (
+                lambda rs: rs[3].update(source="inherited (uncertain; classifier failed)"), bad_link),
+            "link source mismatch": (
+                lambda rs: rs[3]["inherited_from"].update(source="heuristic (offered action)"), bad_link),
+            "heuristic row with a parent": (lambda rs: rs[1].update(inherited_from=link(rs[0])), bad_link),
+        }
+        for name, (mutate, error) in bad.items():
+            with self.subTest(name):
+                rows = json.loads(json.dumps(good_rows()))
+                mutate(rows)
+                with self.assertRaisesRegex(ValueError, error):
+                    Packet(self, rows).report()
+
+    def test_cycles_fail_whatever_the_sources_say(self):
+        rows = good_rows()
+        loop_a = row("s@8", "chore", "small", "over-provisioned", source="inherited")
+        loop_b = row("s@9", "chore", "small", "over-provisioned", source="inherited", parent=link(loop_a))
+        loop_a["inherited_from"] = link(loop_b)
+        rows[3] = {**rows[3], "inherited_from": link(loop_a)}
+        with self.assertRaisesRegex(ValueError, "Cycle"):
+            Packet(self, rows + [loop_a, loop_b]).report()
+        # A malformed cycle through a heuristic-tagged row.
+        rows = good_rows()
+        tagged = row("s@8", "chore", "small", "over-provisioned")
+        rows[3] = {**rows[3], "inherited_from": link(tagged)}
+        tagged["inherited_from"] = link(rows[3])
+        with self.assertRaisesRegex(ValueError, "Cycle"):
+            Packet(self, rows + [tagged]).report()
+
+    def test_missing_rows_fail(self):
+        with self.assertRaisesRegex(ValueError, "Task missing"):
+            Packet(self, [r for r in good_rows() if r["id"] != "s@2"]).report()
+        # A date-filtered export keeps the child and drops the parent.
+        with self.assertRaisesRegex(ValueError, "Parent missing"):
+            Packet(self, [r for r in good_rows() if r["id"] != "s@0"]).report()
+
+    def test_usage_json_backend_is_checked_when_present(self):
+        self.assertIn("not checked", Packet(self, good_rows()).report()["classifier_backend"])
+        self.assertEqual(Packet(self, good_rows(), usage_for("heuristic")).report()["classifier_backend"],
+                         "heuristic")
+        # A model-configured scan whose selected rows look like plain heuristic answers.
+        with self.assertRaisesRegex(ValueError, "bedrock:model"):
+            Packet(self, good_rows(), usage_for("bedrock:model")).report()
+        with self.assertRaisesRegex(ValueError, "No classifier record"):
+            Packet(self, good_rows(), {"findings": []}).report()
+
+    def test_cli_reports_both_scores(self):
+        p = Packet(self, good_rows(), usage_for("heuristic"))
+        out = subprocess.run([sys.executable, "-B", str(SCRIPT), str(p.root), "heuristic", str(p.tasks),
+                              "--exclude", "A4"], capture_output=True, text=True, check=True, cwd=ROOT)
+        report = json.loads(out.stdout)
+        self.assertEqual(report["classifier_backend"], "heuristic")
+        self.assertEqual(report["excluded"], ["A4"])
+        self.assertEqual(report["tasks_sha256"], hashlib.sha256(p.tasks.read_bytes()).hexdigest())
+        self.assertEqual(report["frozen_policy"]["tasks"], 3)
+        self.assertEqual(report["frozen_policy"]["over_queue_true_positive"], 1)
+        self.assertEqual(report["dashboard_flags"]["false_positive"], 1)
+        bad = subprocess.run([sys.executable, "-B", str(SCRIPT), str(p.root), "heuristic", str(p.tasks),
+                              "--exclude", "Z9"], capture_output=True, text=True, cwd=ROOT)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertIn("Unknown alias", bad.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
