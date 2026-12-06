@@ -331,7 +331,7 @@ class Cache:
         self.path = path
         self.scope = scope
         self.data: dict[str, dict] = {}  # payload key -> latest row (kept for readers of the old shape)
-        self.by_task: dict[tuple, dict] = {}  # (task_id, payload key) -> that task's own answer
+        self.by_task: dict[tuple, list] = {}  # (task_id, payload key) -> that task's own answers
         self.by_key: dict[str, list] = {}  # payload key -> every row with that payload, any task
         self.ignored = 0  # rows of another version or scope (legacy caches, reused output dirs)
         if path.exists():
@@ -347,7 +347,7 @@ class Cache:
 
     def _index(self, r: dict) -> None:
         self.data[r["key"]] = r
-        self.by_task[(r.get("task_id"), r["key"])] = r
+        self.by_task.setdefault((r.get("task_id"), r["key"]), []).append(r)
         self.by_key.setdefault(r["key"], []).append(r)
 
     def lookup(self, task_id: str, key: str) -> tuple[dict | None, str]:
@@ -356,13 +356,12 @@ class Cache:
         differently, so no single answer can be identified), or "miss". Independent of row order.
         """
         own = self.by_task.get((task_id, key))
-        if own is not None:
-            return own, "exact"
+        if own:  # this task's answers; several (merged caches, concurrent runs) must agree
+            row = _agreed(own)
+            return (row, "exact") if row else (None, "ambiguous")
         rows = self.by_key.get(key, [])
-        answers = {(r.get("class"), r.get("scope"), r.get("confidence")) for r in rows}
-        if len(answers) == 1:
-            return rows[0], "payload"
-        return None, "ambiguous" if rows else "miss"
+        row = _agreed(rows) if rows else None
+        return (row, "payload") if row else (None, "ambiguous" if rows else "miss")
 
     def add(self, rows: list[dict]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -370,6 +369,17 @@ class Cache:
             for r in rows:
                 self._index(r)
                 f.write(json.dumps(r) + "\n")
+
+
+def _agreed(rows: list) -> dict | None:
+    """The answer when every row gives the same class, scope and confidence, else None.
+
+    Rows that agree but give different reasons yield the lexically first reason, so the
+    explanation does not depend on row order.
+    """
+    if len({(r.get("class"), r.get("scope"), r.get("confidence")) for r in rows}) != 1:
+        return None
+    return min(rows, key=lambda r: str(r.get("reason", "")))
 
 
 def run(ds: Dataset, backend, cache_path: Path, batch_size: int = 25, limit: int | None = None,

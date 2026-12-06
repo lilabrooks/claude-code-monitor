@@ -26,6 +26,7 @@ import bisect
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from datetime import datetime
 
 from .parse import _INJECTED, ANTECEDENT_KEEP, Call, Dataset, project_matches, related_dirs
 
@@ -156,11 +157,13 @@ def _walk(links: dict, start: str | None) -> tuple[str | None, str | None, str]:
     return None, pid, "root"
 
 
-def _by_prompt_id(prompts: list, pid: str | None) -> tuple[str | None, str]:
+def _by_prompt_id(prompts: list, pid: str | None, site_ts=None) -> tuple[str | None, str]:
     if not pid:
         return None, "unattributed: no launch link"
-    if any(e.detail.get("delivered_into") == pid for e in prompts):
-        # a queued prompt arrived during that turn and later records keep its promptId
+    if any(e.detail.get("delivered_into") == pid and (site_ts is None or site_ts >= e.detail["enqueued_at"])
+           for e in prompts):
+        # a queued prompt was typed during that turn before the launch, and later records keep
+        # the turn's promptId; a launch from before it was typed still belongs to the turn
         return None, "unattributed: prompt id spans a queued prompt"
     hits = [e.detail.get("uuid") for e in prompts if e.detail.get("prompt_id") == pid]
     if len(hits) == 1:
@@ -187,7 +190,7 @@ def _run_owner(ds: Dataset, chain: str, prompts_by_session: dict, memo: dict, st
     tu = (run.tool_use_id or ds.launch_results.get(("run", run.workflow_run))
           or ds.launch_results.get(("agent", run.agent_id)))
     sites = ds.launches.get(tu, []) if tu else []
-    owners, pids, reasons = set(), set(), []
+    owners, pids, reasons = set(), {}, []  # pids: promptId -> latest launch time (None if unknown)
     for site_chain, u in sites:
         if site_chain in ds.agents:  # launched by another agent: inherit that agent's owner
             if site_chain == chain:
@@ -202,14 +205,18 @@ def _run_owner(ds: Dataset, chain: str, prompts_by_session: dict, memo: dict, st
         if owner:
             owners.add((run.session_id, owner))
         else:
-            pids.add(pid) if pid else None
+            if pid:
+                site = ds.links.get(site_chain, {}).get(u)
+                t0, t1 = pids.get(pid, False), site.ts if site is not None else None
+                pids[pid] = None if t0 is None or t1 is None else max(t0 or t1, t1)
             reasons.append(f"unattributed: launch ancestry {why}")
     if len(owners) == 1:
         res = (owners.pop(), "launch ancestry" + (" (nested)" if any(c in ds.agents for c, _ in sites) else ""))
     elif len(owners) > 1:
         res = (None, f"unattributed: launch ancestry reaches {len(owners)} prompts")
     elif len(pids) == 1:
-        uuid, how = _by_prompt_id(prompts_by_session.get(run.session_id, []), pids.pop())
+        (pid, site_ts), = pids.items()
+        uuid, how = _by_prompt_id(prompts_by_session.get(run.session_id, []), pid, site_ts)
         res = ((run.session_id, uuid) if uuid else None, how)
     elif not sites:
         res = (None, "unattributed: no launch link")
@@ -246,12 +253,14 @@ def attribute(ds: Dataset) -> Attribution:
         # Number timestamp collisions in full transcript order, before any report filters.
         counts = Counter(t.ts for t in ts_tasks)
         seen = Counter()
-        for t in ts_tasks:
+        for p, t in zip(ps, ts_tasks):
             if counts[t.ts] > 1:
                 seen[t.ts] += 1
                 t.tid = f"{sid}@{t.ts}#{seen[t.ts]}"
             if t.uuid:
                 by_uuid[(sid, t.uuid)] = t
+            for a in p.detail.get("aliases", ()):  # a queued copy of this prompt: its replies are this task's
+                by_uuid[(sid, a)] = t
         tasks.extend(ts_tasks)
 
     owners: dict[str, tuple] = {}
@@ -288,7 +297,8 @@ def attribute(ds: Dataset) -> Attribution:
         if i < 0:
             unattributed.append((c, "unattributed: before the first prompt"))
             continue
-        if any(e.detail.get("enqueued_at") is not None and e.detail["enqueued_at"] <= c.ts < e.ts
+        if any(e.detail.get("enqueued_at") is not None
+               and e.detail["enqueued_at"] <= c.ts < e.detail.get("delivered_by", e.ts)
                for e in prompts_by_session[c.session_id]):
             # typed but not yet delivered: time alone cannot say which of the two turns this is
             unattributed.append((c, "unattributed: queued prompt pending"))
@@ -449,7 +459,7 @@ _OFFER_CONTINUE = re.compile(
     r"(?:continue|proceed) (?:to|with) the next (?:one|file|step|part|section|item|batch))\b(?P<rest>.*)$", re.I | re.S)
 _CONTINUE_TAIL = re.compile(r"^(?:\s*(?:with|from|where|through|until|on|to|the|rest|remaining|it|that|this|them|"
                             r"there|here|same|way|end|left|off|i|we|you|was|were|now|then|files?|ones?|parts?|"
-                            r"steps?|sections?|items?|batch(?:es)?|of|all|other|others?|review|analysis|pass)\b"
+                            r"steps?|sections?|items?|batch(?:es)?|of|all|review|analysis|pass)\b"
                             r"|\s*[,.?!;:)-]+)*\s*$", re.I)
 _OFFER_ACTION = re.compile(r"\b(implement|fix|apply|write|add|create|open|push|commit|merge|deploy|run|delete|"
                            r"remove|update|change|rename|build|install|release|publish|file|draft|send|start|"
@@ -461,14 +471,25 @@ _SIGNOFF = re.compile(r"^(let me know|happy to help|hope (this|that) helps|thank
 SIGNOFF_MAX_WORDS = 15
 
 
+_OFFER_FILLER = {"now", "then", "also", "just", "for", "you", "please", "right", "away", "too", "quickly", "go",
+                 "ahead", "and"}
+_ASKED = re.compile(r"(want me to|should i|shall i|do you want me to|would you like me to|would you like|"
+                    r"ok(ay)? to|want to)$", re.I)  # offers put as a question: what follows is a proposal
+_LEAD_FILLER = re.compile(r"^(?:(?:also|just|now|then|please|still)\s+)+", re.I)
+_CODE = re.compile(r"```.*?(?:```|$)|`[^`\n]*`", re.S)
+
+
 def _offer_paragraph(text: str) -> tuple[str, bool]:
-    """The reply's last paragraph that is not a short sign-off, and whether a sign-off was skipped."""
+    """The reply's last paragraph, after dropping short sign-offs, and whether one was dropped.
+
+    Only text that reads as a sign-off ("Let me know...", "Thanks!") is dropped: a short final
+    instruction ("First, approve the budget.") is what a "yes" answers, so it stays.
+    """
     paras = [p.strip() for p in text.strip().split("\n\n") if p.strip()]
     skipped = False
     while len(paras) > 1:
         last = paras[-1]
-        short = len(last.split()) <= SIGNOFF_MAX_WORDS
-        if short and (_SIGNOFF.match(last) or not _OFFER.search(last)) and not last.rstrip().endswith("?"):
+        if len(last.split()) <= SIGNOFF_MAX_WORDS and _SIGNOFF.match(last) and not last.rstrip().endswith("?"):
             paras.pop()
             skipped = True
         else:
@@ -476,27 +497,49 @@ def _offer_paragraph(text: str) -> tuple[str, bool]:
     return (paras[-1] if paras else ""), skipped
 
 
-def read_offer_detail(text: str) -> tuple[str, str, bool]:
-    """(kind, clause, a sign-off followed the offer). Kinds as in ``read_offer``."""
-    para, signoff = _offer_paragraph(text)
-    tail = para[-600:]
-    offers = [x.strip() for x in re.split(r"(?<=[.?!])\s+", tail) if _OFFER.search(x)]
-    if not offers:
-        return "none", "", signoff
-    clause = offers[-1]
-    if len(offers) > 1:
-        verbs = [frozenset(v.lower() for v in _OFFER_ACTION.findall(o)) for o in offers]
-        if len({v for v in verbs if v}) > 1:
-            return "choice", " ".join(offers), signoff
-    after = clause[list(_OFFER.finditer(clause))[-1].end():].strip(" ,:")
+def _proposal(after: str) -> str:
+    """What the words after one offer phrase propose: "continue" | "action" | "choice" | "unclear"."""
+    after = _LEAD_FILLER.sub("", after.strip(" ,:"))  # "I can also continue" continues
     if _ALTERNATIVE.search(after):
-        return "choice", clause, signoff
+        return "choice"
     m = _OFFER_CONTINUE.match(after)
     if m and _CONTINUE_TAIL.match(m.group("rest")):
-        return "continue", clause, signoff
-    if _OFFER_ACTION.search(after):
-        return "action", clause, signoff
-    return "unclear", clause, signoff
+        return "continue"
+    return "action" if _OFFER_ACTION.search(after) else "unclear"
+
+
+def read_offer_detail(text: str) -> tuple[str, str, bool]:
+    """(kind, clause, a sign-off followed the offer). Kinds as in ``read_offer``.
+
+    Every offer phrase in the paragraph is read with the words up to the next offer phrase
+    or the end of its sentence. One proposal is accepted or continued; two or more distinct
+    proposals, or an alternative inside one, are a choice. Code spans are quoted text, not
+    offers.
+    """
+    para, signoff = _offer_paragraph(_CODE.sub(" ", text))
+    tail = para[-600:]
+    sentences = [x.strip() for x in re.split(r"(?<=[.?!])\s+", tail) if x.strip()]
+    found = []  # (kind, proposal text, sentence, asked as a question, a bare cue to accept)
+    for sent in sentences:
+        ms = list(_OFFER.finditer(sent))
+        for i, m in enumerate(ms):
+            after = sent[m.end():ms[i + 1].start()] if i + 1 < len(ms) else sent[m.end():]
+            words = re.sub(r"[^\w\s]", " ", after).lower().split()
+            found.append((_proposal(after), " ".join(w for w in words if w not in _OFFER_FILLER), sent,
+                          bool(_ASKED.match(m.group(0))), m.group(0).lower() == "say the word"))
+    if not found:
+        return "none", "", signoff
+    # "I can see the bug" or "say the word" proposes nothing; "shall I <unrecognised words>?"
+    # proposes something this reader cannot name, so it still counts as a proposal
+    real = [f for f in found if f[0] != "unclear" or (f[3] and f[1])]
+    offers = [f for f in real if not f[4]]
+    real = offers or real  # "say the word" invites a yes to the offer before it; alone, it is read as one
+    if any(f[0] == "choice" for f in real):
+        return "choice", " ".join(dict.fromkeys(f[2] for f in found)), signoff
+    if len({f[1] for f in real}) > 1:
+        return "choice", " ".join(dict.fromkeys(f[2] for f in real)), signoff
+    kind, _, clause, _, _ = real[0] if real else found[-1]
+    return kind, clause, signoff
 
 
 def read_offer(text: str) -> tuple[str, str]:
@@ -691,6 +734,21 @@ class TaskPlan:
     selected: list  # the calls a filter charges to this task
 
 
+def _parent_first(tasks: list) -> list:
+    """Tasks by time, each after the linked prompt it follows (equal times can sit in any file order)."""
+    by = {(t.session_id, t.uuid): t for t in tasks if t.uuid}
+    out, done = [], set()
+    for t in sorted(tasks, key=lambda t: t.ts):
+        stack = []
+        while t is not None and id(t) not in done and t not in stack:
+            stack.append(t)
+            t = by.get((t.session_id, t.previous_uuid)) if t.previous_uuid else None
+        for x in reversed(stack):
+            done.add(id(x))
+            out.append(x)
+    return out
+
+
 def plan_tasks(ds: Dataset) -> tuple[list[TaskPlan], "Attribution", set | None]:
     """Build tasks from unfiltered data, then apply the filter's project and window rules.
 
@@ -705,19 +763,29 @@ def plan_tasks(ds: Dataset) -> tuple[list[TaskPlan], "Attribution", set | None]:
     plans: list[TaskPlan] = []
     by_uuid: dict[tuple, TaskPlan] = {}
     last: dict[str, TaskPlan] = {}
-    # Keep transcript order for simultaneous prompts so a linked parent is visited first.
-    for t in sorted(att.all_tasks, key=lambda t: t.ts):
+    compacts: dict[str, list] = defaultdict(list)  # main-thread compactions, for prompts without links
+    for e in src.events:
+        if e.kind == "compact" and e.chain.startswith("session:"):
+            compacts[e.session_id].append(e.ts)
+    for t in _parent_first(att.all_tasks):
         eligible = project_matches(project, t.cwd)
+        stop = t.context_stop
         if t.uuid:  # linked records: the nearest human prompt above, within the context bounds
             prev = by_uuid.get((t.session_id, t.previous_uuid)) if t.previous_uuid else None
-        else:  # records without links (old transcripts): the previous prompt by time
+        else:  # records without links (old transcripts): the previous prompt by time, within the same bounds
             prev = last.get(t.session_id)
+            if prev is not None:
+                lo, hi = datetime.fromisoformat(prev.task.ts), datetime.fromisoformat(t.ts)
+                if any(lo <= x <= hi for x in compacts.get(t.session_id, ())):
+                    prev, stop = None, "compaction"
+                elif not related_dirs(t.cwd, prev.task.cwd):
+                    prev, stop = None, "project change"
         omitted = []
         prev_text = clean_prompt(prev.task.prompt) if prev and prev.eligible else ""
         if prev and not prev.eligible:
             omitted.append("previous_prompt: outside --project or cwd unknown")
-        if t.context_stop in CONTEXT_BOUNDS:  # an earlier prompt exists or may exist, beyond the bound
-            omitted.append(f"previous_prompt: context stops at {t.context_stop}")
+        if stop in CONTEXT_BOUNDS:  # an earlier prompt exists or may exist, beyond the bound
+            omitted.append(f"previous_prompt: context stops at {stop}")
         parts = t.antecedent_parts or []
         ctx = [(x, c) for x, c in parts if related_dirs(t.cwd, c)]  # the reply's fragments in this project
         kept = [x for x, c in ctx if project_matches(project, c)]
@@ -778,6 +846,8 @@ def _label_status(row: dict, label_status: dict | None) -> str:
     src = row["source"]
     if src == "omitted":
         return "omitted: prompt outside --project"
+    if src.startswith("inherited") and row["verdict"] == "awaiting classification":
+        return "pending: inherits from a task awaiting classification"
     if src == "awaiting classification":
         why = (label_status or {}).get(row["id"], "no answer")
         return "pending: " + (why.removeprefix("not sent: ") if why != "no answer" else "not classified yet")
@@ -793,8 +863,9 @@ def _label_status(row: dict, label_status: dict | None) -> str:
 
 
 def _unknowns(row: dict) -> list:
+    """Which inputs to the verdict are unknown: a model counts as unknown when it has no policy tier."""
     return [k for k, bad in (("class", row["class"] == UNKNOWN_CLASS), ("scope", row["size"] == UNKNOWN_SCOPE),
-                             ("model", not row["model"]), ("effort", row["effort"] in ("unset", "", None)))
+                             ("model", tier_of(row["model"]) is None), ("effort", row["effort"] in ("unset", "", None)))
             if bad]
 
 

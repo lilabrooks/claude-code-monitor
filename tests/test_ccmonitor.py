@@ -2027,5 +2027,192 @@ class FilteredEvidenceTests(unittest.TestCase):
             self.assertIn("matched to a unique response via all its line timestamps and usage: 2 of 2", buf.getvalue())
 
 
+# ---------------- PR 5 review: one test per reported input ----------------
+
+def _t(s):
+    return f"2026-12-01T10:00:{s:02d}Z"
+
+
+def _h(s, text, uuid, parent=None, cwd=WORK):
+    return _at(_ids(_user(_t(s), text), uuid, parent), cwd)
+
+
+def _m(s, uuid, parent, cwd=WORK, **kw):
+    return _at(_ids(_asst(_t(s), uuid, "claude-opus-5-5", **kw), uuid, parent), cwd)
+
+
+class ReviewFindingTests(unittest.TestCase):
+    """Each input below reproduced a reviewer finding on 44170fa."""
+
+    @staticmethod
+    def _calls(ds):
+        return {t.uuid: sorted(c.key[0] for c in t.calls) for t in attribute(ds).all_tasks}
+
+    @staticmethod
+    def _plan(ds, prompt):
+        from ccmonitor.classify import plan_tasks
+        return next(p for p in plan_tasks(ds)[0] if p.task.prompt == prompt)
+
+    # -- mirrored and duplicated prompt records (parse._settle_queued) --
+
+    def test_reply_under_a_mirrored_queued_record_belongs_to_the_mirror(self):
+        head = [_h(0, "Review examples", "A"), _m(1, "m", "A")]
+        rest = [_h(3, "Rename file", "H", "m"), _delivered(_t(2), "Rename file", "Q", "m", source="H"),
+                _m(6, "qm", "Q")]  # the reply hangs under the queued copy, not under H
+        for name, main, extra in (("one file", head + rest, None), ("resumed", head, rest)):
+            with self.subTest(name):
+                self.assertEqual(self._calls(load(Fixture(main, extra_main=extra).root)),
+                                 {"A": ["m"], "H": ["qm"]})
+
+    def test_identical_request_typed_again_after_a_reply_is_a_new_prompt(self):
+        lines = [_h(0, "Review examples", "A"), _m(1, "m", "A"),
+                 _delivered(_t(2), "Rename file", "Q", "m"), _m(6, "qm", "Q"),
+                 _h(10, "Rename file", "H", "Q"), _m(11, "hm", "H")]
+        self.assertEqual(self._calls(load(Fixture(lines).root)), {"A": ["m"], "Q": ["qm"], "H": ["hm"]})
+
+    def test_record_copied_into_a_resumed_file_is_one_task(self):
+        main = [_h(0, "Review examples", "A"), _m(1, "m", "A"),
+                _delivered(_t(2), "Rename file", "Q", "m"), _m(6, "qm", "Q")]
+        att = attribute(load(Fixture(main, extra_main=[main[0], main[2]]).root))
+        self.assertEqual(sorted(task_id(t) for t in att.all_tasks),
+                         ["s1@2026-12-01T10:00:00+00:00", "s1@2026-12-01T10:00:02+00:00"])
+
+    def test_equal_time_prompts_split_across_files_keep_their_parent(self):
+        # s1-part2.jsonl is read before s1.jsonl, so B is seen before its parent A
+        ds = load(Fixture([_h(3, "Review examples", "A")],
+                          extra_main=[_h(3, "Review example B", "B", "A"), _m(4, "mb", "B")]).root)
+        p = self._plan(ds, "Review example B")
+        self.assertEqual((p.parent and p.parent.task.uuid, p.previous_prompt), ("A", "Review examples"))
+
+    def test_queued_prompt_drops_wrapper_bodies(self):
+        for tag in ("user-prompt-submit-hook", "bash-stdout", "task-notification"):
+            text = f"Rename the config key\n<{tag}>WRAPPED body</{tag}>"
+            ds = load(Fixture([_h(0, "Review examples", "A"), _m(1, "m", "A"),
+                               _delivered(_t(2), text, "Q", "m"), _m(6, "qm", "Q")]).root)
+            (q,) = [e for e in ds.events if e.kind == "prompt" and e.detail.get("queued")]
+            self.assertEqual(q.detail["text"], "Rename the config key", tag)
+
+    # -- delivery timing (parse._settle_queued, classify.attribute) --
+
+    def test_call_before_the_first_record_under_a_delivery_is_unattributed(self):
+        lines = [_h(0, "Review examples", "A"), _m(1, "m", "A"), _enqueue(_t(2)),
+                 _ids(_tool_result(_t(3), "x", "ok"), "p", "m"),
+                 _m(6, "orphan", "missing"),  # after the parent record, before anything under the delivery
+                 {**_enqueue(_t(8)), "operation": "remove"},
+                 _delivered(_t(2), "Rename file", "Q", "p"), _m(10, "qm", "Q")]
+        att = attribute(load(Fixture(lines).root))
+        self.assertEqual([(c.key[0], why) for c, why in att.unattributed],
+                         [("orphan", "unattributed: queued prompt pending")])
+
+    def test_chained_deliveries_are_dated_in_order(self):
+        lines = [_h(0, "Review examples", "A"), _m(10, "late", "A"),
+                 _delivered(_t(1), "First task", "Q1", "late"), _delivered(_t(2), "Second task", "Q2", "Q1"),
+                 _m(12, "mb", "Q2"), _m(5, "lost", "missing")]
+        att = attribute(load(Fixture(lines).root))
+        self.assertEqual([(t.uuid, t.ts[11:19], sorted(c.key[0] for c in t.calls)) for t in att.all_tasks],
+                         [("A", "10:00:00", ["late"]), ("Q1", "10:00:10", []), ("Q2", "10:00:10", ["mb"])])
+        self.assertEqual([(c.key[0], why) for c, why in att.unattributed],
+                         [("lost", "unattributed: queued prompt pending")])
+
+    def test_worker_launched_before_the_queued_prompt_keeps_its_prompt_id_owner(self):
+        o = "claude-opus-5-5"
+        main = [
+            _ids(_user("2026-12-01T10:00:00Z", "Audit the retry logic"), "uA", None, "pA"),
+            _ids(_asst("2026-12-01T10:00:05Z", "mA", o), "aA", "uA"),
+            _ids(_tool_result("2026-12-01T10:00:10Z", "y", "ok"), "tL", "gone", "pA"),  # broken parent link
+            _ids(_asst("2026-12-01T10:00:12Z", "mL", o, content=_launch("tuW")), "aL", "tL"),
+            _ids(_tool_result("2026-12-01T10:01:10Z", "x", "ok"), "tA", "aA", "pA"),
+            _delivered("2026-12-01T10:01:00Z", "Then merge it", "qB", "tA"),
+            _ids(_asst("2026-12-01T10:01:20Z", "mB", o), "aB", "qB"),
+        ]
+        worker = [_ids(_user("2026-12-01T10:00:13Z", "w"), "w0"),
+                  _ids(_asst("2026-12-01T10:00:40Z", "w", o), "w1", "w0")]
+        att = attribute(load(Fixture(main, worker, sub_meta={"toolUseId": "tuW"}).root))
+        owner = {c.key[0]: t.prompt.split()[0] for t in att.tasks for c in t.calls}
+        self.assertEqual(owner["w"], "Audit")  # launched at 10:00:12, before B was typed at 10:01:00
+        self.assertNotIn("w", [c.key[0] for c, _ in att.unattributed])
+
+    # -- offer reading (classify.read_offer_detail) --
+
+    def test_offer_phrasings_reported_by_the_review(self):
+        from ccmonitor.classify import route_task
+        cases = {
+            "Choose one: I can fix the parser or I can continue?": "uncertain",  # "or" between two offers
+            "I can review alpha. I can review beta.": "uncertain",  # parallel options
+            "Options: I can fix the parser; I can also continue.": "uncertain",
+            "I can fix the parser.\n\nFirst, approve the budget.": "uncertain",  # the last line is no sign-off
+            "Shall I continue with the other analysis?": "uncertain",  # continuation verb, new object
+            "Want me to continue? The log says `should I delete the cache`.": "inherit",  # quoted, not offered
+            "Want me to fix it? Shall I move the config over to YAML?": "uncertain",  # a second, unnamed proposal
+            "I can finish the review.": "inherit",
+            "I can fix the parser.\n\nThanks!": "accept",
+            "I can fix it. Say the word and I will start.": "accept",  # a cue to the same offer
+            "Want me to fix it? I can see the log too.": "accept",  # "I can see" proposes nothing
+        }
+        for reply, route in cases.items():
+            with self.subTest(reply):
+                self.assertEqual(route_task("yes", {}, True, reply).kind, route)
+
+    # -- context bounds for prompts without links (classify.plan_tasks) --
+
+    def test_prompt_without_links_stops_at_a_directory_change_and_a_compaction(self):
+        unlinked = {k: v for k, v in _h(3, "Review example B", "B", cwd="/elsewhere").items()
+                    if k not in ("uuid", "parentUuid")}
+        compact = {"type": "system", "subtype": "compact_boundary", "timestamp": _t(2), "sessionId": "s1",
+                   "cwd": WORK, "uuid": "comp", "parentUuid": "m"}
+        cases = {
+            "project change": [_h(0, "Review examples", "A"), _m(1, "m", "A"), unlinked,
+                               _m(4, "mb", "missing", cwd="/elsewhere")],
+            "compaction": [_h(0, "Review examples", "A"), _m(1, "m", "A"), compact,
+                           _user(_t(3), "Review example B"), _m(4, "mb", "missing")],
+        }
+        for stop, lines in cases.items():
+            p = self._plan(load(Fixture(lines).root), "Review example B")
+            self.assertEqual((p.parent, p.previous_prompt), (None, ""), stop)
+            self.assertIn(f"previous_prompt: context stops at {stop}", p.omitted)
+            self.assertIn("previous_prompt", llm_classify.payload_for(p)["omitted"])
+
+    def test_reply_wholly_in_another_directory_stops_the_context(self):
+        lines = [_h(0, "Review examples", "A"), _m(1, "m", "A", cwd="/elsewhere", content=_say("Off-project reply")),
+                 _h(3, "Review example B", "B", "m"), _m(4, "mb", "B")]
+        p = self._plan(load(Fixture(lines).root), "Review example B")
+        self.assertEqual((p.parent, p.previous_prompt, p.antecedent), (None, "", ""))
+        self.assertIn("previous_prompt: context stops at project change", p.omitted)
+
+    # -- cache replay (llm_classify.Cache) --
+
+    def test_conflicting_saved_answers_do_not_depend_on_row_order(self):
+        def cache(rows):
+            path = Path(tempfile.mkdtemp()) / "c.jsonl"
+            path.write_text("".join(json.dumps({"key": "k", "task_id": "a", "class": "chore", "scope": "small",
+                                                "confidence": c, "reason": r, "v": llm_classify.PROMPT_VERSION,
+                                                "scope_id": "all"}) + "\n" for c, r in rows))
+            return llm_classify.Cache(path)
+        for rows in ([(0.4, "x"), (0.9, "y")], [(0.9, "y"), (0.4, "x")]):
+            c = cache(rows)
+            self.assertEqual((c.lookup("a", "k"), c.lookup("b", "k")), ((None, "ambiguous"), (None, "ambiguous")))
+        for rows in ([(0.9, "x"), (0.9, "y")], [(0.9, "y"), (0.9, "x")]):  # same answer, different reasons
+            c = cache(rows)
+            self.assertEqual([(r["reason"], how) for r, how in (c.lookup("a", "k"), c.lookup("b", "k"))],
+                             [("x", "exact"), ("x", "payload")])
+
+    # -- report labels (classify._label_status, classify._unknowns) --
+
+    def test_inherited_pending_row_says_pending(self):
+        ds = load(Fixture([_h(0, "Review examples", "A"), _m(1, "m", "A"),
+                           _h(3, "continue", "B", "m"), _m(4, "mb", "B")]).root)
+        res = llm_classify.run(ds, SelectedUsageAndReplayTests.Raise(), Path(tempfile.mkdtemp()) / "c.jsonl", limit=0)
+        rows = fit_report(ds, overrides=res.overrides, label_status=res.status)["tasks"]
+        self.assertEqual([(r["verdict"], r["label_status"]) for r in rows],
+                         [("awaiting classification", "pending: over --classifier-limit"),
+                          ("awaiting classification", "pending: inherits from a task awaiting classification")])
+
+    def test_model_without_a_policy_tier_is_listed_as_unknown(self):
+        (row,) = fit_report(load(Fixture([_h(0, "Review examples", "A"),
+                                          _at(_ids(_asst(_t(1), "x", "custom-xyz"), "x", "A"), WORK)]).root))["tasks"]
+        self.assertEqual((row["model"], row["verdict"]), ("custom-xyz", "right-sized (model unknown)"))
+        self.assertIn("model", row["unknown"])
+
+
 if __name__ == "__main__":
     unittest.main()

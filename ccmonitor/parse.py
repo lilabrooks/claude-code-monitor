@@ -230,7 +230,11 @@ def _queued_prompt(d: dict) -> str | None:
         text = "\n".join(b.get("text") or "" for b in text if isinstance(b, dict) and b.get("type") == "text")
     if not isinstance(text, str):
         return None
-    text = head_tail(_INJECTED.sub(" ", text).strip(), 4000, 1000)
+    stripped = text.strip()
+    if stripped.lower().startswith(_AUTOMATED):  # an automated event, judged before any stripping
+        return None
+    # hook, shell-output and notification wrappers are not the user's words
+    text = head_tail(_ASSISTANT_INJECTED.sub(" ", _INJECTED.sub(" ", stripped)).strip(), 4000, 1000)
     if not text or text.lower().startswith(_AUTOMATED):
         return None
     return text
@@ -292,6 +296,7 @@ class Link:
     kind: str  # "human" | "user" | "assistant" | "compact" | "interrupt" | "other"
     msg_id: str | None = None  # assistant records: message id, to gather all text of one response
     cwd: str | None = None  # the record's own working directory
+    ts: datetime | None = None  # the record's timestamp
 
 
 def _components(path: str) -> list[str]:
@@ -370,6 +375,8 @@ def _context(links: dict, texts: dict, chain: str, start: str | None, cwd0: str 
         in_reply = rec.kind == "assistant" and (chain, rec.msg_id) in texts
         if in_reply and frags is None:  # one response: judged fragment by fragment, not as a record
             frags = list(texts[(chain, rec.msg_id)])
+            if not any(related_dirs(cwd0, c) for _, c in frags):  # written entirely elsewhere
+                return None, frags, "project change"
         elif not in_reply and not related_dirs(cwd0, rec.cwd):
             return None, frags or [], "project change"
         if rec.human:
@@ -378,43 +385,79 @@ def _context(links: dict, texts: dict, chain: str, start: str | None, cwd0: str 
     return None, frags or [], "start of session"
 
 
-def _settle_queued(events: list, links: dict, rec_ts: dict) -> list:
-    """Date each queued delivery, drop mirrored copies, and note the turn it arrived in.
+def _settle_queued(events: list, links: dict, rec_ts: dict) -> tuple[list, dict]:
+    """One event per prompt record, queued deliveries dated, mirrored copies mapped.
 
-    The attachment carries its enqueue time; it was delivered no earlier than the record it
-    is linked under. A queued prompt that also appears as an ordinary human record (the
-    record named by ``source_uuid``, or a direct child with the same text) is one prompt:
-    the ordinary record is kept. ``delivered_into`` is the promptId of the turn it arrived
-    in: records after it keep that promptId, so a promptId alone cannot tell the two apart.
+    Returns (events, alias): alias maps (chain, uuid) of a dropped queued copy to the human
+    record that represents the same prompt, so replies linked under either belong to it.
+
+    - A record copied into a resumed file is the same prompt: the first copy is kept.
+    - A queued prompt mirrored by an ordinary human record is one prompt. The mirror is the
+      record named by ``source_uuid``, or the only same-text child when no reply hangs under
+      the queued record (an identical request typed again after a reply is a new prompt).
+    - A delivery is dated no earlier than the record it is linked under, settled in chain
+      order when that record is itself a queued delivery. ``delivered_by`` is the first
+      record under it: between enqueue and that time, time alone cannot say which turn a
+      call belongs to.
+    - ``delivered_into`` is the promptId of the turn it arrived in: records after it keep
+      that promptId, so a promptId alone cannot tell the two apart.
     """
-    texts = {(e.chain, e.detail.get("uuid")): e.detail.get("text") for e in events
-             if e.kind == "prompt" and not e.detail.get("queued")}
+    seen, unique = set(), []
+    for e in events:
+        if e.kind == "prompt" and e.detail.get("uuid"):
+            k = (e.chain, e.detail["uuid"])
+            if k in seen:
+                continue
+            seen.add(k)
+        unique.append(e)
+    ordinary = {(e.chain, e.detail.get("uuid")): e for e in unique
+                if e.kind == "prompt" and not e.detail.get("queued")}
     children: dict[tuple, list] = defaultdict(list)
     for chain, recs in links.items():
         for u, rec in recs.items():
             if rec.parent:
                 children[(chain, rec.parent)].append(u)
-    out = []
-    for e in events:
+    alias: dict = {}
+    out, queued = [], []
+    for e in unique:
         if e.kind != "prompt" or not e.detail.get("queued"):
             out.append(e)
             continue
         u, recs = e.detail["uuid"], links.get(e.chain, {})
         src = e.detail.get("source_uuid")
-        mirrors = ([src] if src and (e.chain, src) in texts else []) + [
-            c for c in children.get((e.chain, u), []) if texts.get((e.chain, c)) == e.detail["text"]]
-        if mirrors:
-            rec = recs.get(u)
-            if rec is not None:  # the attachment becomes an ordinary link, the human record owns the turn
-                recs[u] = Link(rec.parent, rec.prompt_id, False, "other", None, rec.cwd)
+        mirror = src if src and (e.chain, src) in ordinary else None
+        if mirror is None:
+            kids = children.get((e.chain, u), [])
+            same = [c for c in kids if (e.chain, c) in ordinary and ordinary[(e.chain, c)].detail.get("text")
+                    == e.detail["text"]]
+            replies = [c for c in kids if c not in same and recs.get(c) is not None and recs[c].kind == "assistant"]
+            mirror = same[0] if len(same) == 1 and not replies else None
+        if mirror:
+            alias[(e.chain, u)] = mirror
+            ordinary[(e.chain, mirror)].detail.setdefault("aliases", []).append(u)
             continue
-        parent = recs.get(e.detail.get("parent"))
-        pts = rec_ts.get((e.chain, e.detail.get("parent")))
-        if pts is not None and pts > e.ts:
-            e.ts = pts  # delivered after the record it follows, not when it was typed
-        e.detail["delivered_into"] = _turn_prompt_id(recs, e.detail.get("parent")) if parent else None
+        queued.append(e)
         out.append(e)
-    return out
+    settled: dict = {}  # (chain, uuid) -> delivery time of a queued record
+    for _ in range(len(queued) + 1):
+        changed = False
+        for e in queued:
+            k = (e.chain, e.detail.get("parent"))
+            pts = settled.get(k) or rec_ts.get(k)
+            ts = max(e.detail["enqueued_at"], pts) if pts is not None else e.detail["enqueued_at"]
+            if ts != e.ts:
+                e.ts, changed = ts, True
+            settled[(e.chain, e.detail["uuid"])] = ts
+        if not changed:
+            break
+    for e in queued:
+        u, recs = e.detail["uuid"], links.get(e.chain, {})
+        kid_ts = [t for c in children.get((e.chain, u), [])
+                  if (t := settled.get((e.chain, c)) or rec_ts.get((e.chain, c))) is not None]
+        e.detail["delivered_by"] = max(e.ts, min(kid_ts)) if kid_ts else e.ts
+        e.detail["delivered_into"] = (_turn_prompt_id(recs, e.detail.get("parent"))
+                                      if recs.get(e.detail.get("parent")) else None)
+    return out, alias
 
 
 def _turn_prompt_id(recs: dict, u: str | None) -> str | None:
@@ -489,7 +532,7 @@ def load(projects_dir: Path = DEFAULT_PROJECTS_DIR) -> Dataset:
                             else t if t in ("user", "assistant") else "other")
                     links.setdefault(chain, {})[d["uuid"]] = Link(
                         d.get("parentUuid") or d.get("logicalParentUuid"), d.get("promptId"), human, kind,
-                        msg.get("id") if t == "assistant" else None, cwd)
+                        msg.get("id") if t == "assistant" else None, cwd, ts)
 
                 if t == "assistant":
                     m = d.get("message") if isinstance(d.get("message"), dict) else {}
@@ -580,10 +623,11 @@ def load(projects_dir: Path = DEFAULT_PROJECTS_DIR) -> Dataset:
                     elif st == "api_error":
                         events.append(Event(ts, chain, sid, "api_error", {}, cwd))
 
-    events = _settle_queued(events, links, rec_ts)
+    events, alias = _settle_queued(events, links, rec_ts)
     for e in events:  # what came just before: "do both" may only make sense with it
         if e.kind == "prompt":
             prev, frags, stop = _context(links.get(e.chain, {}), texts, e.chain, e.detail.pop("parent", None), e.cwd)
+            prev = alias.get((e.chain, prev), prev)
             e.detail["antecedent_parts"] = frags
             e.detail["antecedent"] = "\n".join(t for t, c in frags if related_dirs(e.cwd, c))[-ANTECEDENT_KEEP:]
             e.detail["previous_uuid"] = prev
