@@ -477,11 +477,11 @@ _OFFER = re.compile(r"\b(want me to|should i|shall i|do you want me to|would you
 # continue?" continues; "want me to fix the remaining tests?", "ready to go on top of main" and
 # "should I add the resume rule?" propose something new.
 _OFFER_CONTINUE = re.compile(
-    r"^(?:just |go ahead and )?(?P<verb>continue|keep going|carry on|go on|resume|proceed|finish(?: up)?|"
-    r"do the rest|do the remaining|handle the rest|(?:move|go) on to the next (?:one|file|step|part|section|item|batch)|"
-    r"(?:continue|proceed) (?:to|with) the next (?:one|file|step|part|section|item|batch))\b(?P<rest>.*)$", re.I | re.S)
+    r"^(?:just |go ahead and )?(?P<verb>(?:(?:move|go) on to|(?:continue|proceed) (?:to|with)) "
+    r"the next (?:one|file|step|part|section|item|batch)|continue|keep going|carry on|go on|resume|proceed|"
+    r"finish(?: up)?|do the rest|do the remaining|handle the rest)\b(?P<rest>.*)$", re.I | re.S)
 # Check each word once; whitespace and these punctuation marks delimit the tail.
-_TAIL_TOKEN = re.compile(r"[^\s,.?!;:)-]+")
+_TAIL_TOKEN = re.compile(r"[^\s,.?!;:()-]+")
 _CONTINUE_WORD = re.compile(
     r"with|from|where|through|until|on|to|the|rest|remaining|it|that|this|them|"
     r"there|here|same|way|end|left|off|i|we|you|was|were|now|then|files?|ones?|parts?|"
@@ -500,7 +500,7 @@ _OFFER_FILLER = {"now", "then", "also", "just", "for", "you", "please", "right",
                  "ahead", "and"}
 _ASKED = re.compile(r"(want me to|should i|shall i|do you want me to|would you like me to|would you like|"
                     r"ok(ay)? to|want to)$", re.I)  # offers put as a question: what follows is a proposal
-_LEAD_FILLER = re.compile(r"^(?:(?:also|just|now|then|please|still)\s+)+", re.I)
+_LEAD_FILLER = re.compile(r"^(?:(?:also|already|just|now|then|please|still)\s+)+", re.I)
 _CODE = re.compile(r"```.*?(?:```|$)|``[^\n]*?``|`[^`\n]*`", re.S)
 
 
@@ -510,9 +510,8 @@ def _mask_code(text: str) -> str:
     return _CODE.sub(lambda m: f" code{names.setdefault(m.group(0).strip(), str(len(names) + 1))} ", text)
 
 
-def _works(after: str) -> bool:
-    """The words after an offer phrase propose work: an action, a continuation or a choice."""
-    return _proposal(after) in ("action", "continue", "choice")
+def _offer_object(after: str) -> str:
+    return _LEAD_FILLER.sub("", after.strip(" ,:"))
 
 
 def _is_signoff(para: str) -> bool:
@@ -520,7 +519,8 @@ def _is_signoff(para: str) -> bool:
     if len(para.split()) > SIGNOFF_MAX_WORDS or para.rstrip().endswith("?"):
         return False
     sentences = [x for x in re.split(r"(?<=[.!])\s+", para.strip()) if x]
-    return all(_SIGNOFF.match(x) and not any(_works(x[m.end():]) for m in _OFFER.finditer(x)) for x in sentences)
+    return all(_SIGNOFF.match(x) and all(_proposal(_offer_object(x[m.end():])) == "unclear"
+                                        for m in _OFFER.finditer(x)) for x in sentences)
 
 
 def _offer_paragraph(text: str) -> tuple[str, bool]:
@@ -540,12 +540,19 @@ def _offer_paragraph(text: str) -> tuple[str, bool]:
 
 def _proposal(after: str) -> str:
     """What the words after one offer phrase propose: "continue" | "action" | "choice" | "unclear"."""
-    after = _LEAD_FILLER.sub("", after.strip(" ,:"))  # "I can also continue" continues
     if _ALTERNATIVE.search(after):
         return "choice"
     m = _OFFER_CONTINUE.match(after)
     if m and all(_CONTINUE_WORD.fullmatch(word) for word in _TAIL_TOKEN.findall(m.group("rest"))):
         return "continue"
+    if re.match(r"see\s+(?:the|a|an|this|that|your)\b", after, re.I):
+        # An action word can name what was seen ("the failed test"). Look for work
+        # only in a following clause, as in "I can see the typo and fix it".
+        clauses = re.split(r"\b(?:and|then|but)\b", after, maxsplit=1, flags=re.I)
+        after = clauses[1].strip() if len(clauses) == 2 else ""
+    if re.match(r"answer\s+(?:(?:your|the|this|that|these|those|why|how|what|when|where|which|who|whether)\b"
+                r"|(?:a\s+)?questions?\s+(?:about|on|regarding)\s+\w)", after, re.I):
+        return "action"
     return "action" if _OFFER_ACTION.search(after) else "unclear"
 
 
@@ -581,6 +588,7 @@ def read_offer_detail(text: str) -> tuple[str, str, bool]:
         ms = list(_OFFER.finditer(sent))
         for i, m in enumerate(ms):
             after = sent[m.end():ms[i + 1].start()] if i + 1 < len(ms) else sent[m.end():]
+            after = _offer_object(after)
             raw = re.sub(r"[^\w\s]", " ", after).lower().split()
             phrase = m.group(0).lower()
             found.append((_proposal(after), " ".join(w for w in raw if w not in _OFFER_FILLER), sent,
