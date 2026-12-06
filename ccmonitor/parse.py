@@ -451,8 +451,8 @@ def _settle_queued(events: list, links: dict, rec_ts: dict) -> tuple[list, dict]
     record that represents the same prompt, so replies linked under either belong to it.
 
     - A record copied into a resumed file is the same prompt. Copies that disagree merge
-      the same way whatever the file order: the earliest time and only agreed text, parent,
-      directory and prompt ID.
+      the same way whatever the file order: the earliest time, the sole recorded parent if
+      unambiguous, and only agreed text, directory and prompt ID.
     - A queued prompt mirrored by an ordinary human record is one prompt. The mirror is the
       record named by ``source_uuid``, or the only same-text child when no response sits
       anywhere under the queued record outside that child's branch (an identical request
@@ -474,6 +474,7 @@ def _settle_queued(events: list, links: dict, rec_ts: dict) -> tuple[list, dict]
             if k in copies:
                 _merge_copy(copies[k], e)
                 continue
+            e.detail["parent"] = links[e.chain][e.detail["uuid"]].parent
             copies[k] = e
         unique.append(e)
     ordinary = {(e.chain, e.detail.get("uuid")): e for e in unique
@@ -581,7 +582,6 @@ def _merge_copy(kept: "Event", other: "Event") -> None:
     kept.cwd = _agree(kept.cwd, other.cwd)
     d["text"] = _agree(d.get("text"), o.get("text"))
     d["prompt_id"] = _agree(d.get("prompt_id"), o.get("prompt_id"))
-    d["parent"] = _agree(d.get("parent"), o.get("parent"))
     for k in ("enqueued_at",):
         if d.get(k) is not None and o.get(k) is not None:
             d[k] = min(d[k], o[k])
@@ -591,11 +591,15 @@ def _merge_copy(kept: "Event", other: "Event") -> None:
 
 def _merge_link(a: "Link", b: "Link") -> "Link":
     """Two copies of one record's link, merged the same way in either order."""
-    return Link(_agree(a.parent, b.parent), _agree(a.prompt_id, b.prompt_id), a.human or b.human,
+    # Missing parent metadata supplies no competing edge. A previous conflict stays disputed.
+    conflict = a.parent_conflict or b.parent_conflict or (
+        a.parent is not None and b.parent is not None and a.parent != b.parent)
+    parent = None if conflict else a.parent or b.parent
+    return Link(parent, _agree(a.prompt_id, b.prompt_id), a.human or b.human,
                 a.kind if a.kind == b.kind else ("human" if "human" in (a.kind, b.kind) else min(a.kind, b.kind)),
                 _agree(a.msg_id, b.msg_id) if a.msg_id and b.msg_id else (a.msg_id or b.msg_id),
                 _agree(a.cwd, b.cwd), min((x for x in (a.ts, b.ts) if x is not None), default=None),
-                a.parent_conflict or b.parent_conflict or a.parent != b.parent)
+                conflict)
 
 
 def _turn_prompt_id(recs: dict, u: str | None) -> str | None:
@@ -756,7 +760,7 @@ def load(projects_dir: Path = DEFAULT_PROJECTS_DIR) -> Dataset:
                     a = d["attachment"]
                     events.append(Event(ts, chain, sid, "prompt", {
                         "text": queued, "uuid": d["uuid"], "prompt_id": d.get("promptId"),
-                        "parent": d.get("parentUuid") or d.get("logicalParentUuid"), "queued": True,
+                        "queued": True,
                         "enqueued_at": ts, "source_uuid": a.get("source_uuid")}, cwd))
 
                 elif t == "system" and ts is not None:
