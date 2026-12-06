@@ -12,7 +12,7 @@ With the default heuristic classifier and local files, a scan makes **zero outbo
 | Classify with `bedrock` | The Python process sends eligible, uncached task excerpts to the Bedrock Messages API through the optional Anthropic SDK. |
 | Classify with `claude-cli` | The Python process passes the same excerpts to the installed `claude` executable on standard input. That program controls its provider, authentication, and other traffic. |
 
-A per-user config can select a model classifier for future scans, including runs that omit `--classifier`. To force a local scan even on a configured machine, use `python3 -m ccmonitor --no-config --classifier heuristic`. Generating the dashboard never invokes either classifier.
+A per-user config can select a model classifier for future scans, including runs that omit `--classifier`. To force a local scan even on a configured machine, use `python3 -m ccmonitor --no-config --classifier heuristic`. Generating the dashboard never invokes either classifier. A failed model classification can fall back to the local heuristic. The monitor does not try the other model connection. For work data restricted to Bedrock, run offline or choose a route approved for that data. A personal CLI login is a separate destination.
 
 ## What leaves the machine during classification
 
