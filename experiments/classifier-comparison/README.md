@@ -58,6 +58,30 @@ The command refuses a scan it cannot attribute to the heuristic. It rejects dupl
 
 The heuristic reads the current transcripts, so a parser change can move its labels without changing the frozen excerpts. Keep `$HEURISTIC_OUT` outside the checkout; its `tasks.json` holds request text.
 
+## Compare saved answers offline
+
+Run each command separately for `paired-blind-v1` and `followups-blind-v1`. Agreement uses the frozen route and policy table for each observed task. It can run before anyone opens the blind labels. Diagnostics uses the sealed labels and verifies their digest.
+
+```sh
+SCORER=experiments/classifier-comparison/compare.py
+PACKET="$EVAL_DIR/paired-blind-v1"
+python3 -B "$SCORER" "$PACKET" agreement --left-heuristic "$BEFORE/tasks.json" --right-heuristic "$AFTER/tasks.json"
+python3 -B "$SCORER" "$PACKET" diagnostics --heuristic "$BEFORE/tasks.json"
+```
+
+Once terminal receipts are available, supply the arm name, its model configuration file and that run’s results directory. Either side can use a different results directory, including two runs of the same arm.
+
+```sh
+python3 -B "$SCORER" "$PACKET" agreement --left-arm candidate-haiku "$MODELS_JSON" "$RESULTS" --right-arm candidate-sonnet "$MODELS_JSON" "$RESULTS"
+python3 -B "$SCORER" "$PACKET" diagnostics --arm candidate-haiku "$MODELS_JSON" "$RESULTS"
+```
+
+`agreement` reports class matches, scope matches and exact frozen-policy verdict matches overall and by route. The denominator for each match count is `paired`. Each selected task falls into one of `paired`, `left_only`, `right_only` or `neither`. A valid failed-batch receipt contributes missing answers. A missing receipt file or an invalid fingerprint stops the command. A heuristic scan missing a selected task fails its provenance check. Add `--disagreement-aliases` for a local list of paired tasks whose exact frozen verdict differed.
+
+Queue changes run from left to right. `frozen_flags` uses each answer’s frozen verdict and the 0.5 confidence threshold. `dashboard_flags` uses the exact exported queue verdict from both scans. It is null when either source supplies only model receipts.
+
+`diagnostics` counts exact verdict matches with the original answer, then with the blind class alone or blind scope alone substituted. Each uses the same frozen configuration and the answered denominator. Class matches have their own denominator in each confidence band. The equivalent-pair distribution covers **all** labeled tasks, including failed predictions. For each task it counts how many possible class/scope pairs produce the blind verdict. Blind unknown scope uses all labels. Predicted unknown scope uses answered tasks.
+
 ## Future matched run
 
 After separate authorization, pin two approved Bedrock model IDs and one account, region and API. Record those settings and the rate card before running. Use the same pinned Haiku ID for both Haiku arms. All arms use the same frozen JSON schema, excerpt bytes, order, batchmates, low effort, 16,000 output-token cap and provider-default sampling. The packet groups by archived project, up to 25 tasks per request. It contains 12 batches. Rotate the order of the three arms by batch. Bypass classifier-answer caches. Record actual input, cache-write, cache-read and output tokens including provider-billed failed attempts. Do not mix a CLI or archived answer into the paired run. If a pinned model does not support the common configuration, revise and freeze the protocol before running any arm.
