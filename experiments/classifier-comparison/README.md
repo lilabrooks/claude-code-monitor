@@ -4,6 +4,13 @@ The three arms are v4 Haiku, candidate Haiku, and candidate Sonnet. The first pa
 
 The historical packets contain private transcript excerpts and live outside the checkout. For the commands below, set `EVAL_DIR` to your private packet directory and `V4_CACHE` to your archived v4 cache file. The public [classifier guide](../../docs/classifier.md) includes aggregate results.
 
+## Reviewer guidance for future labeling rounds
+
+Include these scope notes in new blind reviewer packets before labeling begins. Use only the excerpt the classifier would see.
+
+- **What work does each check require?** Several checks against one piece of evidence can still form a focused, medium review. A single report can warrant large scope when its conclusions require substantial, separate investigations. A checklist or a required results table tells you what to cover. Its row count alone tells you little about the work.
+- **Would the reference change the scope?** For a follow-up such as “fix that,” read the preceding exchange for what “that” could mean. If it points to one change of clear extent, or all plausible readings support the same size, use that size. If the readings imply different sizes and the excerpt gives no way to choose, record `unknown` for scope and keep any task class the action makes clear.
+
 ## Frozen pilot
 
 The local packet is `paired-blind-v1/`. The candidate prompt was written before drawing the sample. The seeded draw selected 48 of 184 distinct eligible payloads in the archived personal-account v4 corpus, spanning 33 sessions. The draw excluded all 84 sessions containing the 317 task IDs from the previous label sets, route inspections and masking rows. Eligible tasks had their own saved answer and a byte-equivalent reconstructed input under the v4 key. The sample unit is a distinct task payload. The draw used sorted task IDs and seed 2026120517.
