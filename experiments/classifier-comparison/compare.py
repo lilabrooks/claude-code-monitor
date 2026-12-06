@@ -162,6 +162,11 @@ def scan_backend(tasks_path):
     return "heuristic"
 
 
+def _recognized_source(value, allowed):
+    # Source fields come from JSON and can contain unhashable arrays or objects.
+    return isinstance(value, str) and value in allowed
+
+
 def _check_provenance(rows, row, alias):
     """Walk inherited_from links, then require inherited links ending at a heuristic answer."""
     chain, seen = [row], {row["id"]}
@@ -174,10 +179,11 @@ def _check_provenance(rows, row, alias):
         seen.add(pid)
         chain.append(rows[pid])
     for child, parent in zip(chain, chain[1:]):
-        if child["source"] not in INHERITED_SOURCES or child["inherited_from"].get("source") != parent["source"]:
+        if (not _recognized_source(child.get("source"), INHERITED_SOURCES)
+                or child["inherited_from"].get("source") != parent.get("source")):
             # Never echo a source: a model run writes its backend and model identifier there.
             raise ValueError(f"Invalid inherited link: {alias}")
-    if chain[-1]["source"] not in HEURISTIC_SOURCES:
+    if not _recognized_source(chain[-1].get("source"), HEURISTIC_SOURCES):
         raise ValueError(f"Not a heuristic label: {alias}")
 
 
@@ -199,7 +205,7 @@ def heuristic_answers(tasks_path, meta, task_rows):
         if row is None:
             raise ValueError(f"Task missing from {tasks_path}: {i}")
         _check_provenance(rows, row, i)
-        if row["size_source"] not in HEURISTIC_SIZE_SOURCES:
+        if not _recognized_source(row.get("size_source"), HEURISTIC_SIZE_SOURCES):
             raise ValueError(f"Size source not written by the heuristic: {i}")
         origins[i] = (row["source"], row["size_source"])
         answers[i] = {"class": row["class"], "confidence": row["confidence"],
