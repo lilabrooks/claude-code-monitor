@@ -2947,6 +2947,55 @@ class ResumedCopyAndTimingTests(_CLIHarness, unittest.TestCase):
                     for marker in ("MARKleft", "MARKright"):
                         self.assertNotIn(marker, self._sent() + files["tasks.json"])
 
+    def _sent_followup(self, root, project, prompt):
+        self.requests.clear()
+        with tempfile.TemporaryDirectory() as out:
+            self._cli(root, Path(out), *(("--project", project) if project else ()))
+        sent, = [r for _, body in self.requests for r in json.loads(body.split("\n\n", 1)[1])
+                 if r["prompt"] == prompt]
+        return sent
+
+    def test_resumed_yes_uses_the_only_recorded_parent(self):
+        prompt, offer = "Review the parser", "I can fix the parser."
+        prior = [_h(0, prompt, "A"), _m(1, "R", "A", content=_say(offer))]
+        call = _m(3, "work", "T", inp=2, cr=7, out=3)
+        # The canonical graph uses the logical parent when the physical link is absent.
+        for known in ({"parentUuid": "R"}, {"logicalParentUuid": "R"}):
+            for incomplete in ({"parentUuid": None}, {}):
+                base = _h(2, "yes", "T")
+                del base["parentUuid"]
+                copies = [dict(base, **known), dict(base, **incomplete)]
+                for first, second in (copies, copies[::-1]):
+                    root = Fixture([*prior, first, call], extra_main=[second]).root
+                    for project in (None, "/work"):
+                        with self.subTest(known=known, first=first, second=second, project=project):
+                            ds = filter_dataset(load(root), None, None, project, None)
+                            tasks = attribute(ds.full or ds)
+                            self.assertEqual([(t.uuid, [c.key[0] for c in t.calls]) for t in tasks.tasks],
+                                             [("A", ["R"]), ("T", ["work"])])
+                            self.assertEqual(tasks.unattributed, [])
+                            row, = [r for r in fit_report(ds)["tasks"] if r["prompt"] == "yes"]
+                            self.assertEqual((row["route"], row["confidence"], row["verdict"]),
+                                             ("accept", 1.0, "over-provisioned"))
+                            self.assertEqual((row["tokens"], row["uncached_tokens"], row["output_tokens"]),
+                                             (12, 5, 3))
+                            sent = self._sent_followup(root, project, "yes")
+                            self.assertEqual((sent["previous_prompt"], sent["assistant_before"], sent["omitted"]),
+                                             (prompt, offer, []))
+
+    def test_recovered_parent_obeys_compaction_and_session_boundaries(self):
+        prior = [_h(0, "Review the parser", "A"), _m(1, "R", "A", content=_say("I can fix the parser.")),
+                 {"uuid": "C", "type": "system", "subtype": "compact_boundary", "timestamp": _t(2),
+                  "sessionId": "s1", "cwd": WORK, "parentUuid": None, "logicalParentUuid": "R"}]
+        for parent, stop in (("C", "compaction"), (None, "start of session")):
+            with self.subTest(parent=parent):
+                yes = _h(3, "yes", "T")
+                root = Fixture([*prior, yes, _m(4, "work", "T")], extra_main=[dict(yes, parentUuid=parent)]).root
+                ds = load(root)
+                event, = [e for e in ds.events if e.detail.get("uuid") == "T"]
+                self.assertEqual((event.detail["previous_uuid"], event.detail["antecedent"], event.detail["context_stop"]),
+                                 (None, "", stop))
+
     def test_disputed_parent_stops_context_and_billing_at_that_edge(self):
         left = [_h(3, "keep going", "T", "ra"), _m(7, "unresolved", "A")]
         right = [_h(3, "keep going", "T", "rb"), _m(7, "unresolved", "B")]
@@ -2968,6 +3017,9 @@ class ResumedCopyAndTimingTests(_CLIHarness, unittest.TestCase):
                     self.assertEqual([(c.key[0], why) for c, why in att.unattributed],
                                      [("unresolved", "unattributed: conflicting parents")])
                     self.assertEqual(len(owners) + len(att.unattributed), len(ds.calls))
+                    self.assertEqual(sum(c.usage.context + c.usage.output for c in ds.calls), 44)
+                    sent = self._sent_followup(root, project, "keep going")
+                    self.assertEqual((sent["previous_prompt"], sent["assistant_before"]), ("", ""))
                     row, = [r for r in fit_report(ds)["tasks"] if r["prompt"] == "keep going"]
                     self.assertEqual((row["route"], row["inherited_from"], row["context_omitted"]),
                                      ("uncertain", None, ["previous_prompt: context stops at conflicting parents"]))
