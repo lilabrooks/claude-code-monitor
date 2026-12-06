@@ -20,6 +20,8 @@ If a routine lookup accounts for a big share of my Claude Code spend, I want to 
 
 ## Try the demo
 
+[Open the interactive orchard demo](https://lilabrooks.github.io/claude-code-monitor/) to explore synthetic usage data in your browser.
+
 From a clone or an extracted source archive, run these commands in the directory containing `pyproject.toml`. The [synthetic orchard demo](examples/demo/projects/orchard/) runs offline with Python 3.11+ and its standard library. You can try it without installing Claude Code or setting up an account.
 
 ```sh
