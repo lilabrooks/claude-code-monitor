@@ -81,7 +81,10 @@ def main(argv: list[str] | None = None) -> int:
             a.classifier_model = config.classifier_model
         a.pricing = a.pricing or config.pricing or DEFAULT_PRICING
         prices = PriceBook(a.pricing) if a.cost else None
-    except (OSError, ValueError) as exc:
+    except OSError as exc:
+        print(f"Cannot read price table {a.pricing}: {exc.strerror}", file=sys.stderr)
+        return 2
+    except ValueError as exc:
         print(exc, file=sys.stderr)
         return 2
     raw = load(a.projects_dir)
