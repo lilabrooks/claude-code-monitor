@@ -10,6 +10,13 @@ A local CLI that reads Claude Code sessions and builds an HTML dashboard of toke
 
 If a routine lookup accounts for a big share of my Claude Code spend, I want to see what I asked for, how much context Claude reread from cache, and whether a cheaper model is worth trying next time.
 
+## What the dashboard shows
+
+- **Spend and cache.** Track tokens and estimated cost by month and task type, with separate counts for cache reads and writes. [PR 5](https://github.com/lilabrooks/claude-code-monitor/pull/5) adds attribution for queued prompts you send while Claude is still working.
+- **[Context history](#context-history).** Follow input size from call to call in a main or subagent thread. See where the task changed and when Claude compacted the conversation.
+- **[Review queue](#read-the-review-queue).** Read each flagged request, compare the model and effort used with the suggested alternative, and sort by estimated savings at the same token usage.
+- **[Monthly review](#monthly-review).** Compare spending with the previous month and see which task types drove the change.
+
 ## Try the demo
 
 From a clone or an extracted source archive, run these commands in the directory containing `pyproject.toml`. The [synthetic orchard demo](examples/demo/projects/orchard/) runs offline with Python 3.11+ and its standard library. You can try it without installing Claude Code or setting up an account.
