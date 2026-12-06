@@ -91,6 +91,8 @@ An unreadable or invalid config, an unknown key, or a missing explicit `--config
 
 ## Privacy and classification
 
+To report a security issue confidentially, follow the [security policy](SECURITY.md).
+
 [Network traffic and data handling](docs/network.md) lists inbound and outbound connections by mode, the exact classifier fields, and what stays in local reports and caches.
 
 [How the classifier works and how it was tested](docs/classifier.md) explains task types, scope, follow-up routing, and the blind-label agreement behind the review queue.
