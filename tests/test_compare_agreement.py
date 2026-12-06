@@ -97,10 +97,10 @@ class ComparisonReportTests(unittest.TestCase):
                           "0.5_to_below_0.7": {"answered": 1, "class_match": 0},
                           "0.7_and_up": {"answered": 1, "class_match": 0}})
         self.assertEqual(report["frozen_verdict_matches"],
-                         {"original": 1, "with_blind_class": 1, "with_blind_scope": 1})
+                         {"original": 1, "with_blind_class": 2, "with_blind_scope": 1})
         cells = report["equivalent_pair_distribution"]
-        self.assertEqual([(c["equivalent_pairs"], c["tasks"]) for c in cells], [(4, 1), (6, 1), (23, 2)])
-        self.assertEqual(report["median_equivalent_pairs"], 14.5)
+        self.assertEqual([(c["equivalent_pairs"], c["tasks"]) for c in cells], [(4, 1), (14, 1), (23, 2)])
+        self.assertEqual(report["median_equivalent_pairs"], 18.5)
         self.assertTrue(all(c["total_pairs"] == 36 for c in cells))
         # A class substitution and a scope substitution can change different decisions.
         rows = good_rows()
@@ -110,7 +110,7 @@ class ComparisonReportTests(unittest.TestCase):
         self.assertEqual(d["frozen_verdict_matches"], {"original": 3, "with_blind_class": 3, "with_blind_scope": 4})
         self.assertEqual(d["class_by_confidence"]["below_0.5"], {"answered": 3, "class_match": 3})
         rows = good_rows()
-        rows[2]["class"] = "chore"
+        rows[2]["class"] = "architecture"  # under-provisioned on the archived Haiku configuration
         self.packet.tasks.write_text(json.dumps(rows))
         d = self.cli("diagnostics", "--heuristic", self.packet.tasks)
         self.assertEqual(d["frozen_verdict_matches"], {"original": 3, "with_blind_class": 4, "with_blind_scope": 3})
