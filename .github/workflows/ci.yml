@@ -74,9 +74,19 @@ jobs:
         run: |
           python -m venv venv
           venv/bin/python -m pip install --no-index --no-deps "$GITHUB_WORKSPACE"/dist/*.whl
-          venv/bin/ccmonitor --no-config --projects-dir "$GITHUB_WORKSPACE/examples/demo/projects" --cost --out report
+          git -C "$GITHUB_WORKSPACE" archive HEAD examples/demo/projects/orchard | tar -x
+          venv/bin/ccmonitor --no-config --classifier heuristic --projects-dir examples/demo/projects --cost --out report
           venv/bin/ccmonitor dashboard --no-config --from report
       - run: python scripts/check_release.py --report "$RUNNER_TEMP/report"
+      - name: Stage the verified dashboard for Pages
+        run: |
+          mkdir "$RUNNER_TEMP/pages"
+          cp "$RUNNER_TEMP/report/dashboard.html" "$RUNNER_TEMP/pages/index.html"
+      - name: Upload the single-page demo
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: ${{ runner.temp }}/pages
 
   browsers:
     name: Dashboard browsers
@@ -116,3 +126,23 @@ jobs:
           python -m ccmonitor dashboard --no-config --from "$RUNNER_TEMP/report"
           read -ra engines <<< "$ENGINES"
           NODE_PATH="$GITHUB_WORKSPACE/ci/node_modules" node tests/dashboard-browsers.cjs "$RUNNER_TEMP/report/dashboard.html" "${engines[@]}"
+
+  pages:
+    name: Publish orchard demo
+    if: github.event_name != 'pull_request'
+    needs: [package, browsers, secrets, tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    concurrency:
+      group: github-pages
+      cancel-in-progress: false
+    steps:
+      - name: Deploy the verified demo
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
