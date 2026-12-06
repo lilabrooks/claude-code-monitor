@@ -1776,8 +1776,10 @@ class SelectedUsageAndReplayTests(unittest.TestCase):
         key = {i.key for i in items}
         self.assertEqual(len(key), 1)  # one payload key shared by every task
         (k,) = key
+        owners = {it.task_id: it.record_id for it in items}
         path = Path(tempfile.mkdtemp()) / "c.jsonl"
-        path.write_text("".join(json.dumps({"key": k, "task_id": tid, "class": cls, "scope": "small",
+        path.write_text("".join(json.dumps({"key": k, "task_id": tid, "record_id_v1": owners[tid],
+                                            "class": cls, "scope": "small",
                                             "confidence": conf, "reason": "", "v": llm_classify.PROMPT_VERSION,
                                             "scope_id": "all", "model": "none"}) + "\n"
                                 for tid, cls, conf in rows))
@@ -2191,16 +2193,17 @@ class ReviewFindingTests(unittest.TestCase):
     def test_conflicting_saved_answers_do_not_depend_on_row_order(self):
         def cache(rows):
             path = Path(tempfile.mkdtemp()) / "c.jsonl"
-            path.write_text("".join(json.dumps({"key": "k", "task_id": "a", "class": "chore", "scope": "small",
+            path.write_text("".join(json.dumps({"key": "k", "task_id": "a", "record_id_v1": ["s", "a"],
+                                                "class": "chore", "scope": "small",
                                                 "confidence": c, "reason": r, "v": llm_classify.PROMPT_VERSION,
                                                 "scope_id": "all"}) + "\n" for c, r in rows))
             return llm_classify.Cache(path)
         for rows in ([(0.4, "x"), (0.9, "y")], [(0.9, "y"), (0.4, "x")]):
             c = cache(rows)
-            self.assertEqual((c.lookup("a", "k"), c.lookup("b", "k")), ((None, "ambiguous"), (None, "ambiguous")))
+            self.assertEqual((c.lookup(("s", "a"), "k"), c.lookup(("s", "b"), "k")), ((None, "ambiguous"), (None, "ambiguous")))
         for rows in ([(0.9, "x"), (0.9, "y")], [(0.9, "y"), (0.9, "x")]):  # same answer, different reasons
             c = cache(rows)
-            self.assertEqual([(r["reason"], how) for r, how in (c.lookup("a", "k"), c.lookup("b", "k"))],
+            self.assertEqual([(r["reason"], how) for r, how in (c.lookup(("s", "a"), "k"), c.lookup(("s", "b"), "k"))],
                              [("x", "exact"), ("x", "payload")])
 
     # -- report labels (classify._label_status, classify._unknowns) --
@@ -2278,7 +2281,8 @@ class StableReplayTests(unittest.TestCase):
         items, _ = llm_classify.select_items(ds, llm_classify.identity(self.Raise()))
         uuid = {task_id(t): t.uuid for t in attribute(ds).all_tasks}
         answer = {"A": ("analysis", "large", 0.5), "B": ("chore", "small", 0.4), "C": ("analysis", "medium", 0.9)}
-        llm_classify.Cache(path).add([{"key": i.key, "task_id": i.task_id, "class": answer[uuid[i.task_id]][0],
+        llm_classify.Cache(path).add([{"key": i.key, "task_id": i.task_id, "record_id_v1": i.record_id,
+                                       "class": answer[uuid[i.task_id]][0],
                                        "scope": answer[uuid[i.task_id]][1], "confidence": answer[uuid[i.task_id]][2],
                                        "reason": "seeded", "v": llm_classify.PROMPT_VERSION, "scope_id": "all",
                                        "model": "none", "supersedes": True} for i in items])
@@ -2339,6 +2343,87 @@ class StableReplayTests(unittest.TestCase):
             self.assertEqual({t.uuid: [c.key[0] for c in t.calls] for t in att.tasks},
                              {"A": ["ma"], "B": ["mb"], "C": ["mc"]})
 
+
+
+class CacheIdentityMigrationTests(unittest.TestCase):
+    Raise = SelectedUsageAndReplayTests.Raise
+    PROMPT = "Rename the example"
+
+    def test_old_delivery_time_can_be_another_queued_tasks_enqueue_time(self):
+        ds = load(Fixture([
+            _h(0, "Review the toy example", "A"), _m(4, "p1", "A"), _m(6, "p2", "A"),
+            _delivered(_t(2), self.PROMPT, "B", "p1"), _delivered(_t(4), self.PROMPT, "C", "p2"),
+            _m(9, "b_work", "B"), _m(10, "c_work", "C"),
+        ]).root)
+        fake = self.Raise()
+        items, _ = llm_classify.select_items(ds, llm_classify.identity(fake))
+        a, b, c = items
+        self.assertEqual(b.key, c.key)
+        # The old writer used delivery times (4, 6); the new report uses enqueue times (2, 4).
+        legacy = [{"key": i.key, "task_id": "s1@" + _t(s).replace("Z", "+00:00"),
+                   "class": "chore", "confidence": confidence}
+                  for i, s, confidence in [(a, 0, 0.7), (b, 4, 0.4), (c, 6, 0.9)]]
+        self.assertEqual(legacy[1]["task_id"], c.task_id)
+        path = _cache_rows(Path(tempfile.mkdtemp()) / "cache.jsonl", legacy)
+        replay = llm_classify.run(ds, fake, path, limit=0)
+        self.assertEqual((replay.requests, dict(replay.cache_hits)), (0, {"payload": 1, "ambiguous": 2}))
+        rows = {r["id"]: r for r in fit_report(ds, 0.5, replay.overrides, label_status=replay.status)["tasks"]}
+        self.assertEqual([rows[i.task_id]["verdict"] for i in (b, c)], ["awaiting classification"] * 2)
+
+        # Only C receives a fresh answer. An unresolved legacy conflict must survive that write.
+        fresh = _Seeded({self.PROMPT: {"class": "chore", "scope": "small", "confidence": 0.9}})
+        self.assertEqual(llm_classify.run(ds, fresh, path, limit=1).sent, 1)
+        self.assertEqual(json.loads(path.read_text().splitlines()[-1])["record_id_v1"], ["s1", "C"])
+        replay = llm_classify.run(ds, fake, path, limit=0)
+        self.assertEqual((replay.requests, dict(replay.cache_hits)),
+                         (0, {"payload": 1, "ambiguous": 1, "exact": 1}))
+        rows = {r["id"]: r for r in fit_report(ds, 0.5, replay.overrides, label_status=replay.status)["tasks"]}
+        self.assertEqual((rows[b.task_id]["verdict"], rows[c.task_id]["verdict"]),
+                         ("awaiting classification", "over-provisioned"))
+
+        # Agreeing legacy answers can still avoid all new requests.
+        legacy[1]["confidence"] = 0.9
+        _cache_rows(path, legacy)
+        replay = llm_classify.run(ds, fake, path, limit=0)
+        self.assertEqual((replay.requests, dict(replay.cache_hits)), (0, {"payload": 3}))
+
+    def test_growing_snapshot_keeps_exact_identity_without_sending_identifiers(self):
+        ds = load(Fixture([_h(0, self.PROMPT, "A"), _m(1, "one", "A")]).root)
+        path = Path(tempfile.mkdtemp()) / "cache.jsonl"
+        fake = _Seeded({self.PROMPT: {"class": "chore", "scope": "small", "confidence": 0.9}})
+        res = llm_classify.run(ds, fake, path)
+        old_id, = res.overrides
+        expanded = load(Fixture([_h(0, self.PROMPT, "A"), _m(1, "one", "A")],
+                                extra_main=[_h(0, self.PROMPT, "B"), _m(2, "two", "B")]).root)
+        items, _ = llm_classify.select_items(expanded, llm_classify.identity(fake))
+        a = next(i for i in items if i.record_id == ("s1", "A"))
+        self.assertNotEqual(a.task_id, old_id)
+        self.assertNotIn("record_id", llm_classify.user_message(items))
+        replay = llm_classify.run(expanded, self.Raise(), path, limit=0)
+        self.assertEqual((replay.requests, replay.overrides[a.task_id]["cache_match"]), (0, "exact"))
+
+    def test_only_explicit_uuid_suffix_proves_legacy_identity(self):
+        uuid = "11111111-1234-4321-8765-123456789012"
+        path = _cache_rows(Path(tempfile.mkdtemp()) / "cache.jsonl", [
+            {"key": "k", "task_id": f"s1@2026-12-01T00:00:00+00:00#{uuid}", "confidence": 0.9},
+            {"key": "k", "task_id": "s1@2026-12-01T00:00:00+00:00#1", "confidence": 0.4},
+        ])
+        cache = llm_classify.Cache(path)
+        self.assertEqual(cache.lookup(("s1", uuid), "k")[1], "exact")
+        for owner in [("s2", uuid), ("s1", "1"), None]:
+            self.assertEqual(cache.lookup(owner, "k"), (None, "ambiguous"))
+        self.assertEqual(cache.lookup(("s1", uuid), "changed payload"), (None, "miss"))
+        self.assertEqual(llm_classify.Cache(path, "another scope").lookup(("s1", uuid), "k"), (None, "miss"))
+
+    def test_unknown_owner_rows_cannot_supersede_each_other(self):
+        ds = load(Fixture([_user(_t(0), self.PROMPT), _m(1, "result", "missing")]).root)
+        item, = llm_classify.select_items(ds, llm_classify.identity(self.Raise()))[0]
+        self.assertIsNone(item.record_id)
+        path = _cache_rows(Path(tempfile.mkdtemp()) / "cache.jsonl", [
+            {"key": item.key, "task_id": item.task_id, "confidence": c, "supersedes": True}
+            for c in (0.4, 0.9)])
+        replay = llm_classify.run(ds, self.Raise(), path, limit=0)
+        self.assertEqual((replay.requests, dict(replay.cache_hits)), (0, {"ambiguous": 1}))
 
 
 class MirrorTraversalTests(unittest.TestCase):
@@ -2422,7 +2507,8 @@ class ConflictRetryTests(unittest.TestCase):
     def _seed(self, ds, confs, **extra):
         (it, *_) = llm_classify.select_items(ds, llm_classify.identity(self.Raise()))[0]
         path = _cache_rows(Path(tempfile.mkdtemp()) / "c.jsonl",
-                           [{"key": it.key, "task_id": it.task_id, "class": "chore", "confidence": c, **extra}
+                           [{"key": it.key, "task_id": it.task_id, "record_id_v1": it.record_id,
+                             "class": "chore", "confidence": c, **extra}
                             for c in confs])
         return path, it
 
@@ -2464,7 +2550,8 @@ class ConflictRetryTests(unittest.TestCase):
         self.assertEqual((res.status[it.task_id], path.read_text()), ("failed", before))
         self.assertEqual(self._replay(ds, path)[1], {"ambiguous": 1})
         with path.open("a") as f:  # another scope's fresh answer for this very task
-            f.write(json.dumps({"key": it.key, "task_id": it.task_id, "class": "chore", "scope": "small",
+            f.write(json.dumps({"key": it.key, "task_id": it.task_id, "record_id_v1": it.record_id,
+                                "class": "chore", "scope": "small",
                                 "confidence": 0.8, "v": llm_classify.PROMPT_VERSION, "scope_id": "other",
                                 "supersedes": True}) + "\n")
         self.assertEqual(self._replay(ds, path)[1], {"ambiguous": 1})
@@ -2472,7 +2559,8 @@ class ConflictRetryTests(unittest.TestCase):
         other = next(i for i in llm_classify.select_items(two, llm_classify.identity(self.Raise()))[0]
                      if i.task_id != it.task_id)
         with path.open("a") as f:
-            f.write(json.dumps({"key": other.key, "task_id": other.task_id, "class": "chore", "scope": "small",
+            f.write(json.dumps({"key": other.key, "task_id": other.task_id, "record_id_v1": other.record_id,
+                                "class": "chore", "scope": "small",
                                 "confidence": 0.8, "v": llm_classify.PROMPT_VERSION, "scope_id": "all",
                                 "supersedes": True}) + "\n")
         res, hits = self._replay(two, path)
