@@ -2,6 +2,6 @@
   "name": "ccmonitor-browser-checks",
   "private": true,
   "devDependencies": {
-    "playwright-core": "1.62.1"
+    "playwright-core": "1.65.2"
   }
 }
