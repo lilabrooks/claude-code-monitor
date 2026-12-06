@@ -156,6 +156,7 @@ class CompanionControlTests(unittest.TestCase):
                             "--projects-dir", str(project.root), "--out", out],
                            capture_output=True, text=True, cwd=ROOT, check=True)
             rows = json.loads((Path(out) / "tasks.json").read_text())
+            task_bytes = (Path(out) / "tasks.json").read_bytes()
             usage = json.loads((Path(out) / "usage.json").read_text())
 
         self.assertEqual([r["route"] for r in rows], ["uncertain", "direct", "accept", "inherit", "uncertain"])
@@ -166,7 +167,9 @@ class CompanionControlTests(unittest.TestCase):
 
         # Gold labels are immaterial here; every exported row must be scorable.
         gold = [(f"A{i}", row["id"], "chore", "small") for i, row in enumerate(rows, 1)]
-        result = run_cli(Packet(self, rows, usage, gold))
+        packet = Packet(self, rows, usage, gold)
+        packet.tasks.write_bytes(task_bytes)  # preserve the bytes bound by the real scan
+        result = run_cli(packet)
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(report["frozen_policy"]["answered"], 5)

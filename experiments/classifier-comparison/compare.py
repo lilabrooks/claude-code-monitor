@@ -129,16 +129,22 @@ INHERITED_SOURCES = {"inherited", "inherited (uncertain)"}
 HEURISTIC_SIZE_SOURCES = {"footprint", "unknown"}
 
 
-def scan_backend(tasks_path):
-    """Validate a companion usage.json. None when there is no file; otherwise it must record the heuristic.
+def _usage_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key == "tasks_sha256" and key in fields:
+            raise ValueError("Duplicate task digest")
+        fields[key] = value
+    return fields
 
-    Errors name the problem, never the file's contents.
-    """
+
+def scan_pairing(tasks_path, tasks_sha256):
+    """Validate the companion's heuristic backend and any declared binding to the scored bytes."""
     usage = tasks_path.parent / "usage.json"
     try:
         usage.lstat()  # a dangling or inaccessible entry exists; only a missing one is absent
     except FileNotFoundError:
-        return None
+        return "absent"
     except OSError as error:
         raise ValueError(f"{usage} could not be checked ({type(error).__name__})") from None
     try:
@@ -146,7 +152,7 @@ def scan_backend(tasks_path):
     except OSError as error:
         raise ValueError(f"{usage} exists but could not be read ({type(error).__name__})") from None
     try:
-        data = json.loads(raw)
+        data = json.loads(raw, object_pairs_hook=_usage_fields)
     except (ValueError, UnicodeDecodeError):
         raise ValueError(f"{usage} is not valid JSON") from None
     findings = data.get("findings") if isinstance(data, dict) else None
@@ -159,7 +165,11 @@ def scan_backend(tasks_path):
         raise ValueError(f"{usage} has no classifier backend in its task_fit finding")
     if record["classifier"] != "heuristic":
         raise ValueError(f"{usage} records a classifier other than the heuristic")
-    return "heuristic"
+    if "tasks_sha256" not in data:
+        return "legacy_unbound"
+    if data["tasks_sha256"] != tasks_sha256:
+        raise ValueError("Companion tasks_sha256 does not match the scored task bytes")
+    return "verified"
 
 
 def _recognized_source(value, allowed):
@@ -187,15 +197,16 @@ def _check_provenance(rows, row, alias):
         raise ValueError(f"Not a heuristic label: {alias}")
 
 
-def heuristic_answers(tasks_path, meta, task_rows):
-    """Map each gold task to its row in task_rows, the parsed tasks.json of a local heuristic scan.
-
-    Returns per-alias answers for the frozen-policy score, dashboard flags, and (label source,
-    size source), plus the backend recorded in usage.json (None when absent: row provenance only).
-    """
-    backend = scan_backend(tasks_path)
+def heuristic_answers(tasks_path, meta):
+    """Read one task snapshot for its digest, provenance checks and both sets of verdicts."""
+    data = tasks_path.read_bytes()
+    tasks_sha256 = digest(data)
+    pairing = scan_pairing(tasks_path, tasks_sha256)
+    provenance = {"tasks_sha256": tasks_sha256, "usage_pairing": pairing,
+                  "classifier_backend": ("not checked: no usage.json beside tasks.json; row provenance only"
+                                         if pairing == "absent" else "heuristic")}
     rows = {}
-    for r in task_rows:
+    for r in json.loads(data):
         if r["id"] in rows:
             raise ValueError(f"Duplicate task ID in {tasks_path}")
         rows[r["id"]] = r
@@ -213,7 +224,7 @@ def heuristic_answers(tasks_path, meta, task_rows):
         # The dashboard queues exactly this verdict (ccmonitor/dashboard.py, _task_row). It already
         # applies the footprint relax-only rule and appends "(low confidence)" below the threshold.
         flags[i] = row["verdict"] == "over-provisioned"
-    return answers, flags, origins, backend
+    return answers, flags, origins, provenance
 
 
 def dashboard_flag_score(labels, meta, flags):
@@ -231,12 +242,10 @@ def heuristic_report(tasks_path, meta, labels, exclude=()):
     unknown = set(exclude) - set(labels)
     if unknown:
         raise ValueError(f"Unknown alias to exclude: {', '.join(sorted(unknown))}")
-    data = tasks_path.read_bytes()  # read once: the digest describes exactly the bytes scored
-    answers, flags, origins, backend = heuristic_answers(tasks_path, meta, json.loads(data))
+    answers, flags, origins, provenance = heuristic_answers(tasks_path, meta)
     kept = {i: r for i, r in labels.items() if i not in exclude}
     return {
-        "tasks_sha256": digest(data),
-        "classifier_backend": backend or "not checked: no usage.json beside tasks.json; row provenance only",
+        **provenance,
         "excluded": sorted(exclude),
         "label_sources": dict(Counter(origins[i][0] for i in kept)),
         "size_sources": dict(Counter(origins[i][1] for i in kept)),
@@ -327,10 +336,8 @@ def source_options(parser, prefix=""):
 
 def answer_source(root, m, meta, tasks, arm_args):
     if tasks is not None:
-        data = tasks.read_bytes()
-        answers, flags, _, backend = heuristic_answers(tasks, meta, json.loads(data))
-        return answers, flags, {"type": "heuristic", "tasks_sha256": digest(data),
-                                "classifier_backend": backend or "not checked: no usage.json"}
+        answers, flags, _, provenance = heuristic_answers(tasks, meta)
+        return answers, flags, {"type": "heuristic", **provenance}
     arm, config, results = arm_args
     if arm not in m["arms"]:
         raise ValueError("Unknown receipt arm")

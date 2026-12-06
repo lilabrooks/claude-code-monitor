@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import sys
 from datetime import datetime, timedelta, timezone
@@ -148,7 +149,9 @@ def main(argv: list[str] | None = None) -> int:
 
     a.out.mkdir(parents=True, exist_ok=True)
     call_threads, threads = context_threads(ds)
+    task_bytes = json.dumps(tasks, indent=2, default=str).encode("utf-8")
     report = {
+        "tasks_sha256": hashlib.sha256(task_bytes).hexdigest(),
         "context_threads": threads,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "source": {"projects_dir": str(a.projects_dir), "files": ds.files_read, "bad_lines": ds.bad_lines,
@@ -160,7 +163,7 @@ def main(argv: list[str] | None = None) -> int:
         "findings": findings,
     }
     (a.out / "usage.json").write_text(json.dumps(report, indent=2, default=str))
-    (a.out / "tasks.json").write_text(json.dumps(tasks, indent=2, default=str))
+    (a.out / "tasks.json").write_bytes(task_bytes)
     with (a.out / "calls.csv").open("w", newline="") as f:
         w = csv.writer(f)
         head = ["ts", "session", "project", "subagent_type", "model_raw", "model", "endpoint", "effort",
