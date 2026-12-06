@@ -1,0 +1,13 @@
+include .gitignore
+include docs/classifier.md docs/network.md docs/images/demo-dashboard.png
+include examples/demo/projects/orchard/archive-season.jsonl
+include examples/demo/projects/orchard/demo.jsonl
+include examples/demo/projects/orchard/demo/subagents/agent-weather.jsonl
+include examples/demo/projects/orchard/demo/subagents/agent-weather.meta.json
+include scripts/reconcile.py
+include tests/__init__.py tests/dashboard-browsers.cjs
+include experiments/classifier-comparison/README.md
+include experiments/classifier-comparison/candidate.txt
+include experiments/classifier-comparison/prepare.py
+include experiments/classifier-comparison/prepare_followups.py
+include experiments/classifier-comparison/compare.py

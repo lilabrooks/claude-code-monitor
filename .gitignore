@@ -1,0 +1,37 @@
+out/
+__pycache__/
+*.pyc
+.venv/
+build/
+dist/
+*.egg-info/
+.DS_Store
+
+# Transcripts, price tables and generated reports, including custom --out directories.
+*.jsonl
+*.json
+!/pricing.json
+!/ccmonitor/assets/pricing.json
+calls.csv
+dashboard.html
+!/ccmonitor/assets/dashboard.html
+
+# Only the checked-in orchard fixtures belong in the demo.
+/examples/demo/**
+!/examples/demo/**/
+!/examples/demo/projects/orchard/archive-season.jsonl
+!/examples/demo/projects/orchard/demo.jsonl
+!/examples/demo/projects/orchard/demo/subagents/agent-weather.jsonl
+!/examples/demo/projects/orchard/demo/subagents/agent-weather.meta.json
+
+# Local settings and negotiated pricing.
+config.toml
+private-pricing/
+
+# Local reviewer handoffs and private evaluation packets
+private-evaluations/
+paired-blind-v*/
+followups-blind-v*/
+review-handoffs/
+codex-review-prompt*
+claude-review-prompt*

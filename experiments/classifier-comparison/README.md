@@ -1,0 +1,68 @@
+# Paired classifier comparison
+
+The three arms are v4 Haiku, candidate Haiku, and candidate Sonnet. The first pair measures the effect of changing the system prompt. The second measures the effect of changing the model. The production classifier still uses its own system prompt. The experiment scripts use local files and never invoke a provider.
+
+The historical packets contain private transcript excerpts and live outside the checkout. For the commands below, set `EVAL_DIR` to your private packet directory and `V4_CACHE` to your archived v4 cache file. The public [classifier guide](../../docs/classifier.md) includes aggregate results.
+
+## Frozen pilot
+
+The local packet is `paired-blind-v1/`. The candidate prompt was written before drawing the sample. The seeded draw selected 48 of 184 distinct eligible payloads in the archived personal-account v4 corpus, spanning 33 sessions. The draw excluded all 84 sessions containing the 317 task IDs from the previous label sets, route inspections and masking rows. Eligible tasks had their own saved answer and a byte-equivalent reconstructed input under the v4 key. The sample unit is a distinct task payload. The draw used sorted task IDs and seed 2026120517.
+
+One Codex reviewer (also the prompt author) assigned class and scope using only the shuffled anonymous excerpts and omission indicators. The reviewer froze the labels before inspecting any selected task's answer. The private review packet contains no model labels, confidence, route or actual configuration. The gold file is `review/labels.csv`; the model inputs are under `inputs/`. Never add the gold, metadata, prior answers or diagnostic examples to a request.
+
+The draw contains 47 direct routes and one accepted offer. The reviewer assigned three unknown/unknown pairs and no known-class/unknown-scope pair. This pilot can measure common decisions, with limited evidence on follow-ups and abstention. No inherited task receives inference. Future targeted edge cases need their own results and denominator. Do not redraw until errors appear, tune on these labels or combine these numbers with the earlier 48.
+
+## Follow-up diagnostic set
+
+`followups-blind-v1/` holds a separate draw of 42 billed tasks from 27 local sessions. No source task, session or full classifier payload overlaps the random 48. The draw also excluded the 317 previously reviewed task IDs. Of the 27 sessions, 25 contain a different task from an earlier historical review.
+
+`prepare_followups.py` selected from the current local parser using seed 2026120523. It screened short prompts for retry wording first, then the accept route, then short action requests referring to prior material, then uncertain acceptances. It drew 10/10, 12/44, 16/64 and 4/23 eligible tasks from those four groups. The screen deliberately includes near misses such as discussing a retry schedule. It covers routes that can receive classifier answers; inherited continuations require a separate routing evaluation.
+
+One Codex reviewer labeled the shuffled excerpts without seeing a saved answer, configuration, route or selection group. `review/labels.csv` records class, scope, accepted-offer and retry flags, plus the evidence for each decision. The labels identify 20 accepted offers, 8 actual retries and 6 cases with an identifiable class and unknown scope. Four other tasks had unknown class and scope. These categories overlap. Use each subset's own denominator. Keep all 42 rows for the diagnostic score, including near misses, and report the random 48 separately.
+
+The model batches contain only anonymous IDs and excerpts. They use the same frozen prompts and schema as the random sample. The results directory for a future run should also be separate. The comparison uses current excerpts, so the archived v4 cache is not a complete baseline for this packet.
+
+```sh
+python3 -B experiments/classifier-comparison/compare.py "$EVAL_DIR/followups-blind-v1" verify
+python3 -B experiments/classifier-comparison/compare.py "$EVAL_DIR/followups-blind-v1" check-current-inputs
+```
+
+## Offline checks
+
+Run from the repository root:
+
+```sh
+python3 -B experiments/classifier-comparison/compare.py "$EVAL_DIR/paired-blind-v1" verify
+python3 -B experiments/classifier-comparison/compare.py "$EVAL_DIR/paired-blind-v1" check-current-inputs
+python3 -B experiments/classifier-comparison/compare.py "$EVAL_DIR/paired-blind-v1" archive "$V4_CACHE"
+```
+
+The last command is a descriptive historical baseline. The CLI run had different batching and provider conditions. Its answers cannot substitute for the matched v4 Haiku arm. The score uses the archived task's observed model and effort, a frozen lookup table of the local policy outcomes, and the original confidence threshold of 0.5 for queue flags.
+
+After Claude's fixes, rerun the input check. Inspect any changed IDs locally for route, ownership, excerpt and project eligibility. Keep the archived pilot as historical evidence. For a deployment comparison, make a new version for the same selected IDs, with corrected inputs and actual configuration. Reblind changed excerpts before opening predictions, keep all eligible rows paired, report tasks that left the inference population separately, and report the denominator. Never substitute a new task for one that became inherited or ineligible. Explicitly check data approval before ever submitting personal-account excerpts to a work account.
+
+## Future matched run
+
+After separate authorization, pin two approved Bedrock model IDs and one account, region and API. Record those settings and the rate card before running. Use the same pinned Haiku ID for both Haiku arms. All arms use the same frozen JSON schema, excerpt bytes, order, batchmates, low effort, 16,000 output-token cap and provider-default sampling. The packet groups by archived project, up to 25 tasks per request. It contains 12 batches. Rotate the order of the three arms by batch. Bypass classifier-answer caches. Record actual input, cache-write, cache-read and output tokens including provider-billed failed attempts. Do not mix a CLI or archived answer into the paired run. If a pinned model does not support the common configuration, revise and freeze the protocol before running any arm.
+
+The following command only emits the request envelope locally. Supply the exact approved model ID. Send only the inner body when a live run is authorized. Keep model-visible IDs t0, t1, etc. within each batch. Do not print real requests to a shared log.
+
+```sh
+python3 -B experiments/classifier-comparison/compare.py "$EVAL_DIR/paired-blind-v1" request candidate-haiku batch-01.txt MODEL_ID
+```
+
+Store one terminal receipt per batch at `RESULTS/ARM/batch-NN.json`. Record the request fingerprint from the envelope and the verified model ID. Use the provider's schema output for tasks. Use status failed with an empty tasks array for a failed or malformed batch; score as missing across all original tasks. Use one attempt per arm/batch, with SDK auto-retries disabled. Use only verified usage and cost; if a provider failure has unknown token counts, keep the raw failure and disclose that accounting is incomplete before scoring. A null usd is allowed and prevents a cost conclusion.
+
+```json
+{"request_sha256":"…","model":"…","status":"ok","tasks":[{"id":"t0","class":"analysis","scope":"medium","confidence":0.8,"reason":"Compares deployment constraints"}],"usage":{"input_tokens":100,"cache_write_tokens":0,"cache_read_tokens":0,"output_tokens":20},"usd":null}
+```
+
+Save `models.json` as an object with keys `v4-haiku`, `candidate-haiku`, and `candidate-sonnet`, each mapped to its pinned ID. Score all terminal receipts together:
+
+```sh
+python3 -B experiments/classifier-comparison/compare.py "$EVAL_DIR/paired-blind-v1" score models.json RESULTS
+```
+
+The primary endpoint is exact policy-verdict agreement across all originally selected, eligible tasks, including abstention reasons. Score every task at every confidence. Report paired gains and losses, class and scope agreement separately, joint agreement, oversized/undersized scope, false unknowns, known labels on reviewer-unknown tasks, and failures. For the actual review queue, report true/false over-provisioned flags and missed flags at 0.5. Report wrong actionable flags separately so a change between two abstention reasons cannot be mistaken for correcting a model recommendation.
+
+Use the observed classifier tokens and approved account rates to compute incremental dollars per net additional correct verdict. Hold the original task configuration fixed for scoring. A positive result does not establish savings or quality when running the underlying tasks on a cheaper model. A tie, more wrong actionable flags, or only a change in abstention wording gives no reason by itself to adopt a costlier model. Treat small paired differences as inconclusive and examine whether gains cluster in a single session. Set a spending tolerance before a live run if an automatic adoption decision is wanted.

@@ -1,0 +1,419 @@
+"""Classify tasks with Claude Haiku instead of the keyword heuristic.
+
+Two backends share one prompt, schema, batching and on-disk cache:
+
+* ``claude-cli`` runs ``claude -p`` (Claude Code's non-interactive mode). It uses
+  whatever provider and credentials Claude Code is already configured with, so
+  at work it goes through the same approved Bedrock setup as interactive use.
+  No new credentials. Runs are not saved as sessions, so they don't show up in
+  the next analysis.
+* ``bedrock`` calls Claude in Amazon Bedrock directly with the Anthropic SDK
+  (``pip install "anthropic[bedrock]"``). Only for when this tool has been given
+  its own AWS access.
+
+What is sent (prompt v4): for each task routed for its own label, the prompt text
+with injected system reminders removed, bounded to 1,200 characters (the first 800
+and the last 400, so an instruction at the end of a pasted document survives); the
+first 200 characters of the previous prompt in the session; for short prompts (40
+words or fewer) only, the last 400 characters of the assistant reply immediately
+before, so an acceptance like "do both" can be read against the proposal it
+accepts; and the names of any of those excerpts --project left out. Every excerpt
+must itself pass --project (see classify.plan_tasks). No tool-activity summary:
+class and scope are judged from the request, not from how much work followed.
+Anything the user typed or pasted, or the assistant wrote, inside those excerpts
+is sent as-is, including private names or secrets; nothing else from the transcript.
+
+Several tasks share one request, so text in one prompt can in principle sway
+another task's label. The schema limits answers to the known classes and unknown; labels
+only feed the report.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from .classify import POLICY, SIZES, UNKNOWN_CLASS, UNKNOWN_SCOPE, TaskPlan, clean_prompt, plan_tasks, task_id
+from .parse import Dataset, head_tail
+
+# v2 added scope. v3: no activity line, head+tail prompt, assistant text before short
+# prompts, and an explicit "unknown" scope. v4: assistant_before is the immediately preceding
+# reply only (never across a human turn, compaction or resume), each excerpt must pass
+# --project, an "omitted" list says which context was left out, and class "unknown" exists for
+# an acceptance of something not shown. Answers from older versions are never reused.
+PROMPT_VERSION = "v5"
+PROMPT_CHARS, PROMPT_TAIL = 1200, 400
+PREV_CHARS = 200
+ANTECEDENT_CHARS, ANTECEDENT_MAX_WORDS = 400, 40
+
+SYSTEM = """You classify software-engineering requests that a developer gave to an AI coding assistant.
+Each task has the developer's prompt (long prompts keep their start and end, joined by [...]), the
+start of the previous prompt in the session, and, for short prompts, the end of the assistant reply
+just before (assistant_before), which a reply like "do both" may be accepting. "omitted" lists context
+that exists but was deliberately left out; do not guess what it said.
+Pick the ONE class that describes the work the prompt asked for:
+
+- architecture: designing systems, data models, ADRs, plans, roadmaps, approach or trade-off decisions
+- analysis: reviewing code or documents, auditing, assessing, comparing options, investigating, judging whether
+  something is needed or correct, giving advice or recommendations
+- debugging: diagnosing and fixing failures, errors, failing CI or tests
+- implementation: writing or changing code, docs or config to build something already decided
+- research: gathering outside information from the web or documentation
+- exploration: locating or explaining existing code or files without changing them
+- chore: routine mechanics: git commit/push/merge/rebase, PR housekeeping, renames, formatting, installs,
+  cleanup, running a known command, status updates like "pr merged"
+- conversation: greetings, thanks, short acknowledgements, small talk with no real work
+- unknown: the prompt only approves or answers something that is not shown, so the work cannot be told
+
+Judge by what was asked: "review the uncommitted changes" is analysis even though it will run git. A prompt
+asking whether something is worth doing, needed, or the best approach is analysis or architecture, not a chore.
+
+Also give the scope of the request, from the request and the text it responds to:
+- small: a quick answer, a status check, a one-line or one-file change, a single command
+- medium: a focused change or question that needs some investigation or a few files
+- large: multi-file or multi-step work, a full review of a PR or document, a design, a migration
+- unknown: the text shown does not say how much work is asked for (e.g. an acceptance whose proposal is
+  not shown, or a reference to something not quoted). Prefer unknown to a guess.
+
+confidence is 0-1 and is about the class only. reason is at most 12 words."""
+
+SCHEMA = {
+    "type": "object",
+    "properties": {
+        "tasks": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "class": {"type": "string", "enum": [*POLICY, UNKNOWN_CLASS]},
+                    "scope": {"type": "string", "enum": [*SIZES, UNKNOWN_SCOPE]},
+                    "confidence": {"type": "number"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["id", "class", "scope", "confidence", "reason"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["tasks"],
+    "additionalProperties": False,
+}
+
+
+@dataclass
+class Item:
+    task_id: str
+    key: str
+    payload: dict
+
+
+@dataclass
+class Result:
+    overrides: dict = field(default_factory=dict)
+    sent: int = 0  # tasks in requests that returned
+    attempted: int = 0  # tasks in requests made, including ones that failed
+    cached: int = 0
+    skipped_follow_ups: int = 0
+    not_sent_over_limit: int = 0  # uncached tasks left for a later run by --classifier-limit
+    cache_rows_ignored: int = 0  # cache rows of another prompt version or scope
+    scope: str = "all"
+    failed: int = 0
+    requests: int = 0
+    classifier_usage: Counter = field(default_factory=Counter)
+    models_used: Counter = field(default_factory=Counter)
+    errors: list = field(default_factory=list)
+
+
+def scope_of(project: str | None) -> str:
+    """The effective --project scope an answer was produced under ("all" when unrestricted).
+
+    An answer is shaped by its batchmates as well as its own payload: an unrestricted batch can
+    carry personal text into a work task's class or reason. So answers are never shared across
+    scopes, even when the task's own payload is identical.
+    """
+    if project is None:
+        return "all"
+    return "project=" + (str(Path(project).expanduser()) if project.startswith("~") else project)
+
+
+def cache_file(out: Path, project: str | None) -> Path:
+    """One cache file per scope. Unrestricted keeps the historical name; a scoped run never opens it."""
+    sc = scope_of(project)
+    if sc == "all":
+        return out / "classify-cache.jsonl"
+    return out / f"classify-cache.scope-{hashlib.sha256(sc.encode()).hexdigest()[:12]}.jsonl"
+
+
+def identity(backend, scope: str = "all") -> str:
+    """Everything that changes the answer: backend, model, effort, bare mode, prompt version, scope."""
+    return "|".join(str(x) for x in (PROMPT_VERSION, backend.name, getattr(backend, "model", ""),
+                                      getattr(backend, "effort", ""), getattr(backend, "bare", False), scope))
+
+
+def payload_for(pl: TaskPlan) -> dict:
+    """What Haiku sees for one task: the request and its eligible antecedents, bounded.
+
+    Built only from excerpts the plan cleared for --project; anything left out is named in
+    ``omitted`` (a reason, never its text).
+    """
+    text = clean_prompt(pl.task.prompt)
+    before = ""
+    if len(text.split()) <= ANTECEDENT_MAX_WORDS:
+        before = re.sub(r"\s+", " ", pl.antecedent).strip()[-ANTECEDENT_CHARS:]
+    return {"prompt": head_tail(text, PROMPT_CHARS, PROMPT_TAIL), "previous_prompt": pl.previous_prompt[:PREV_CHARS],
+            "assistant_before": before, "omitted": list(dict.fromkeys(o.split(":")[0] for o in pl.omitted))}
+
+
+SEND_ROUTES = ("direct", "accept", "uncertain")
+INVALID_SCOPE = "<invalid>"  # an answer whose scope was present but not a string (e.g. a number)
+
+
+def select_items(ds: Dataset, ident: str) -> tuple[list[Item], int]:
+    """The tasks Haiku should label, from the same plan the report uses.
+
+    A task is needed when it owns a selected call and is routed for its own label, or when a
+    selected task inherits from it through a chain of plain continuations, even if the
+    ancestor itself is outside the time window. Tasks whose prompt fails --project are never
+    sent. Returns (items, inheriting tasks not sent).
+    """
+    plans, _, keep = plan_tasks(ds)
+    needed: set[int] = set()
+    skipped = 0
+    for pl in plans:
+        if not pl.eligible or (keep is not None and not pl.selected):
+            continue
+        if pl.route.kind in SEND_ROUTES:
+            needed.add(id(pl))
+            continue
+        skipped += 1  # inherit: follow the chain to the task whose label it carries
+        anc, seen = pl.parent, set()
+        while anc is not None and anc.eligible and id(anc) not in seen:
+            seen.add(id(anc))
+            if anc.route.kind in SEND_ROUTES:
+                needed.add(id(anc))
+                break
+            anc = anc.parent
+    items = []
+    for pl in plans:
+        if id(pl) in needed:
+            payload = payload_for(pl)
+            key = hashlib.sha256(json.dumps([ident, payload], sort_keys=True).encode()).hexdigest()
+            items.append(Item(task_id(pl.task), key, payload))
+    return items, skipped
+
+
+def user_message(batch: list[Item]) -> str:
+    rows = [{"id": f"t{i}", **it.payload} for i, it in enumerate(batch)]
+    return ("Classify each task. Return one entry per id.\n\n" + json.dumps(rows, ensure_ascii=False, indent=0))
+
+
+# Measured 2026-12-05, full run of 49 requests via claude -p without --bare: about 11k input
+# tokens per request against a ~3.9k payload estimate (Claude Code adds its own context,
+# e.g. the global CLAUDE.md), and about 2.1k output tokens per request (thinking included).
+CLI_OVERHEAD_INPUT_TOKENS = 7_000
+OUTPUT_TOKENS_PER_REQUEST = 2_100
+
+
+def estimate_input_tokens(batch: list[Item]) -> int:
+    """Payload only: system prompt + schema + tasks, at 4 characters per token."""
+    return (len(SYSTEM) + len(json.dumps(SCHEMA)) + len(user_message(batch))) // 4
+
+
+# ---------------- backends ----------------
+
+class ClaudeCLIBackend:
+    """``claude -p`` with no tools, no MCP servers, no session saved."""
+
+    name = "claude-cli"
+
+    def __init__(self, model: str = "haiku", effort: str = "low", bare: bool = False,
+                 claude_bin: str | None = None, timeout: int = 600, runner=subprocess.run):
+        self.model, self.effort, self.bare, self.timeout, self.runner = model, effort, bare, timeout, runner
+        self.bin = claude_bin or shutil.which("claude") or "claude"
+
+    def command(self) -> list[str]:
+        cmd = [self.bin, "-p", "--model", self.model, "--output-format", "json",
+               "--json-schema", json.dumps(SCHEMA), "--system-prompt", SYSTEM,
+               "--tools", "", "--strict-mcp-config", "--no-session-persistence"]
+        if self.effort:
+            cmd += ["--effort", self.effort]
+        if self.bare:
+            cmd.append("--bare")
+        return cmd
+
+    def run(self, text: str) -> tuple[dict, dict]:
+        with tempfile.TemporaryDirectory() as cwd:  # empty dir: no project CLAUDE.md picked up
+            p = self.runner(self.command(), input=text, capture_output=True, text=True,
+                            timeout=self.timeout, cwd=cwd, env=os.environ.copy())
+        if p.returncode != 0:
+            raise RuntimeError(f"claude exited {p.returncode}: {(p.stderr or p.stdout)[-500:]}")
+        out = json.loads(p.stdout)
+        if out.get("is_error"):
+            raise RuntimeError(f"claude reported an error: {str(out.get('result'))[:500]}")
+        # Confirmed live (Claude Code 2.1.332): the schema-validated answer is in
+        # "structured_output"; "result" carries the same JSON as text.
+        data = out.get("structured_output")
+        if data is None:
+            data = _loads_lenient(out.get("result") or "")
+        usage = dict(out.get("usage") or {})
+        usage["models"] = list((out.get("modelUsage") or {}).keys())  # what the alias resolved to
+        return data, usage
+
+
+class BedrockBackend:
+    """Claude in Amazon Bedrock (bedrock-mantle) via the Anthropic SDK."""
+
+    name = "bedrock"
+
+    def __init__(self, model: str = "anthropic.claude-haiku-5-5", region: str | None = None,
+                 effort: str = "low", client=None):
+        self.model, self.effort, self.region, self.client = model, effort, region, client
+
+    def _client(self):
+        if self.client is None:  # created on first use so --dry-run needs no SDK or credentials
+            try:
+                from anthropic import AnthropicBedrockMantle
+            except ImportError as e:  # pragma: no cover - depends on local install
+                raise RuntimeError('the bedrock backend needs: pip install -U "anthropic[bedrock]"') from e
+            self.client = AnthropicBedrockMantle(aws_region=self.region) if self.region else AnthropicBedrockMantle()
+        return self.client
+
+    def run(self, text: str) -> tuple[dict, dict]:
+        r = self._client().messages.create(
+            model=self.model,
+            max_tokens=16000,
+            system=SYSTEM,
+            messages=[{"role": "user", "content": text}],
+            output_config={"effort": self.effort, "format": {"type": "json_schema", "schema": SCHEMA}},
+        )
+        if r.stop_reason == "refusal":
+            raise RuntimeError(f"refused: {getattr(r, 'stop_details', None)}")
+        if r.stop_reason == "max_tokens":
+            raise RuntimeError("hit max_tokens; lower --classifier-batch")
+        txt = next(b.text for b in r.content if b.type == "text")
+        u = r.usage
+        usage = {"models": [getattr(r, "model", None) or self.model],
+                 "input_tokens": u.input_tokens, "output_tokens": u.output_tokens,
+                 "cache_read_input_tokens": getattr(u, "cache_read_input_tokens", 0) or 0,
+                 "cache_creation_input_tokens": getattr(u, "cache_creation_input_tokens", 0) or 0}
+        return json.loads(txt), usage
+
+
+_CTRL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _loads_lenient(s: str) -> dict:
+    s = s.strip()
+    if s.startswith("```"):
+        s = s.split("\n", 1)[1].rsplit("```", 1)[0]
+    return json.loads(s)
+
+
+# ---------------- cache + driver ----------------
+
+class Cache:
+    """Answers from earlier runs. Rows of another prompt version or scope are ignored, never deleted."""
+
+    def __init__(self, path: Path, scope: str = "all"):
+        self.path = path
+        self.scope = scope
+        self.data: dict[str, dict] = {}
+        self.ignored = 0  # rows of another version or scope (legacy caches, reused output dirs)
+        if path.exists():
+            for line in path.read_text().splitlines():
+                try:
+                    d = json.loads(line)
+                    if not isinstance(d, dict) or d.get("v") != PROMPT_VERSION or d.get("scope_id") != scope:
+                        self.ignored += isinstance(d, dict)
+                        continue  # an older or other-scope answer must not acquire this run's meaning
+                    self.data[d["key"]] = d
+                except (ValueError, KeyError, TypeError):
+                    continue
+
+    def add(self, rows: list[dict]) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with self.path.open("a") as f:
+            for r in rows:
+                self.data[r["key"]] = r
+                f.write(json.dumps(r) + "\n")
+
+
+def run(ds: Dataset, backend, cache_path: Path, batch_size: int = 25, limit: int | None = None,
+        workers: int = 4, dry_run: bool = False) -> Result:
+    """Label the selected tasks: cache hits are always used; ``limit`` caps only new requests."""
+    scope = scope_of(ds.project)
+    items, skipped = select_items(ds, identity(backend, scope))
+    cache = Cache(cache_path, scope)
+    res = Result(skipped_follow_ups=skipped, cache_rows_ignored=cache.ignored, scope=scope)
+    todo = []
+    for it in items:
+        hit = cache.data.get(it.key)
+        if hit:
+            res.cached += 1
+            res.overrides[it.task_id] = {**hit, "source": f"{backend.name}:{hit.get('model', '')} (cached)"}
+        else:
+            todo.append(it)
+    if limit is not None:
+        res.not_sent_over_limit = max(0, len(todo) - max(0, limit))
+        todo = todo[-limit:] if limit > 0 else []  # most recent; 0 means no requests
+    batches = [todo[i:i + batch_size] for i in range(0, len(todo), batch_size)]
+    if dry_run:
+        res.requests = len(batches)
+        res.sent = len(todo)
+        payload = sum(estimate_input_tokens(b) for b in batches)
+        overhead = CLI_OVERHEAD_INPUT_TOKENS * len(batches) if backend.name == "claude-cli" else 0
+        res.classifier_usage["estimated_input_tokens"] = payload + overhead
+        res.classifier_usage["estimated_output_tokens"] = OUTPUT_TOKENS_PER_REQUEST * len(batches)
+        return res
+
+    def one(batch: list[Item]):
+        data, usage = backend.run(user_message(batch))
+        by_id: dict = {}
+        for d in (data or {}).get("tasks", []):
+            if isinstance(d, dict) and d.get("id") not in by_id:
+                by_id[d.get("id")] = d  # first answer per id wins; later repeats are ignored
+        rows = []
+        for i, it in enumerate(batch):
+            d = by_id.get(f"t{i}")
+            if d and (d.get("class") in POLICY or d.get("class") == UNKNOWN_CLASS):
+                sc = d.get("scope")
+                rows.append({"key": it.key, "task_id": it.task_id, "class": d["class"], "v": PROMPT_VERSION,
+                             "scope_id": scope,
+                             # kept as answered (bounded) so fit_report can tell unknown, missing and invalid apart
+                             "scope": (_CTRL.sub(" ", sc)[:20] if isinstance(sc, str) else
+                                       None if sc is None else INVALID_SCOPE),
+                             "confidence": max(0.0, min(1.0, float(d.get("confidence", 0)))),
+                             "reason": _CTRL.sub(" ", str(d.get("reason", "")))[:120], "model": backend.model})
+        return batch, rows, usage
+
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+        futures = [ex.submit(one, b) for b in batches]
+        for b, f in zip(batches, futures):
+            res.requests += 1
+            res.attempted += len(b)
+            try:
+                batch, rows, usage = f.result()
+            except Exception as e:  # one bad batch falls back to the heuristic, the rest continue
+                res.errors.append(str(e)[:300])
+                continue
+            cache.add(rows)
+            for r in rows:
+                res.overrides[r["task_id"]] = {**r, "source": f"{backend.name}:{backend.model}"}
+            res.sent += len(batch)
+            res.failed += len(batch) - len(rows)
+            for m in usage.get("models") or []:
+                res.models_used[m] += 1
+            for k in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
+                res.classifier_usage[k] += int(usage.get(k) or 0)
+    res.failed += len(todo) - res.sent  # tasks in batches that errored
+    return res

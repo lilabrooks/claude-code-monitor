@@ -1,0 +1,497 @@
+"""Read Claude Code transcripts (~/.claude/projects) into flat records.
+
+Transcript facts this parser relies on (checked against real files, Claude Code 2.1.x):
+
+* One API response is written as several ``type == "assistant"`` lines, one per
+  content block, each repeating the same ``message.id``/``requestId`` and the
+  same ``message.usage``. Calls are de-duplicated on that pair; tool_use names
+  are collected across all the lines.
+* Subagent runs live in ``<project>/<session-id>/subagents/agent-*.jsonl`` and, for
+  workflow agents, ``.../subagents/workflows/<workflow>/agent-*.jsonl``, each with an
+  ``agent-*.meta.json`` beside it carrying ``agentType``.
+* The lines of one response can carry provisional usage (e.g. 1 output token and no
+  stop reason) before the final figures; the latest, largest usage is kept.
+* A main session can span several transcript files, so main-thread calls are
+  chained by session id; each subagent file is its own chain.
+* ``usage.cache_creation`` splits writes into ``ephemeral_5m_input_tokens`` and
+  ``ephemeral_1h_input_tokens``; when absent the write is counted as 5m.
+* ``model == "<synthetic>"`` lines are client-generated (errors, interrupts),
+  not billed API calls, and are skipped.
+* A call without ``requestId`` is keyed on ``message.id`` within its session, so two
+  sessions that reuse a message id stay two calls.
+* Agent ownership (see classify.attribute): a subagent's ``.meta.json`` carries the
+  launching ``toolUseId``; workflow agents sit under ``workflows/<runId>/`` and the
+  launching Workflow call's ``toolUseResult.runId`` names that run. The launch
+  record's ``parentUuid`` ancestry leads to the human prompt that owns the run.
+  Children also carry a ``promptId``, which several parent records can share.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Iterator
+
+from .pricing import ModelId, Usage, normalize_model
+
+DEFAULT_PROJECTS_DIR = Path.home() / ".claude" / "projects"
+
+
+def _ts(s: str | None) -> datetime | None:
+    if not s:
+        return None
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+@dataclass
+class Call:
+    key: tuple
+    ts: datetime
+    chain: str  # transcript file this call belongs to
+    session_id: str
+    project: str
+    is_subagent: bool
+    agent_type: str | None
+    model: ModelId
+    usage: Usage
+    thinking_tokens: int = 0
+    effort: str | None = None
+    stop_reason: str | None = None
+    tools: list[str] = field(default_factory=list)
+    bash_cmds: list[str] = field(default_factory=list)  # command name of each Bash call
+    tool_ids: set = field(default_factory=set, repr=False)
+    web_search_requests: int = 0
+    git_branch: str | None = None
+    entrypoint: str | None = None
+    ttl_known: bool = True
+    cwd: str | None = None  # raw cwd of the record; None = unknown (never matches --project)
+    uuid: str | None = None  # record uuid of the response's first line, for ancestry
+
+
+@dataclass
+class ToolResult:
+    ts: datetime
+    chain: str
+    session_id: str
+    project: str
+    tool: str
+    chars: int
+    is_error: bool
+    cwd: str | None = None
+
+
+@dataclass
+class Event:
+    ts: datetime
+    chain: str
+    session_id: str
+    kind: str  # "prompt" | "compact" | "api_error"
+    detail: dict = field(default_factory=dict)
+    cwd: str | None = None
+
+
+@dataclass
+class AgentRun:
+    """One subagent transcript file, with what links it to its launch."""
+    chain: str
+    session_id: str
+    agent_id: str | None
+    agent_type: str
+    tool_use_id: str | None  # from .meta.json
+    workflow_run: str | None  # workflows/<runId>/ directory
+    prompt_id: str | None  # promptId on the child's first record
+
+
+@dataclass
+class Dataset:
+    calls: list[Call]
+    tool_results: list[ToolResult]
+    events: list[Event]
+    files_read: int
+    bad_lines: int
+    # chain -> last call before a time filter's window, for comparisons at the window edge
+    prior: dict = field(default_factory=dict)
+    # Ownership evidence, from main and agent transcripts.
+    agents: dict = field(default_factory=dict)  # chain -> AgentRun
+    links: dict = field(default_factory=dict)  # chain -> uuid -> Link
+    launches: dict = field(default_factory=dict)  # Agent/Task/Workflow tool_use id -> [(chain, record uuid)]
+    launch_results: dict = field(default_factory=dict)  # ("run", runId) | ("agent", agentId) -> tool_use id
+    project: str | None = None  # the --project rule a filter applied, if any
+    # Set by a filter: the unfiltered dataset (task identity, ownership, footprint) and
+    # out-of-window compactions needed only for edge comparisons, not for counts.
+    full: "Dataset | None" = None
+    context_events: list = field(default_factory=list)
+
+
+def _result_chars(content) -> int:
+    if isinstance(content, str):
+        return len(content)
+    n = 0
+    if isinstance(content, list):
+        for b in content:
+            if isinstance(b, dict):
+                if b.get("type") == "text":
+                    n += len(b.get("text") or "")
+                elif b.get("type") == "image":
+                    # Images are billed by pixels, not characters; ~1.6k tokens is a
+                    # typical screenshot. Express it in chars (x4) for one unit.
+                    n += 1600 * 4
+    return n
+
+
+_SEGMENT = re.compile(r"&&|\|\||;|\||\n")
+
+
+def _first_word(cmd) -> str:
+    """Command name of the first real command: ``cd x && git status`` -> ``git``."""
+    if not isinstance(cmd, str):
+        return ""
+    for seg in _SEGMENT.split(cmd):
+        toks = [t for t in seg.split() if not ("=" in t and not t.startswith("-"))]  # drop FOO=bar
+        while toks and (toks[0] in ("sudo", "time", "env", "command", "exec") or toks[0].startswith("-")):
+            toks = toks[1:]
+        if not toks or toks[0] in ("cd", "pushd", "popd", "export", "set", "source", "."):
+            continue
+        return toks[0].rsplit("/", 1)[-1][:40]
+    return ""
+
+
+# Closed or unclosed (truncated) reminder blocks are removed before anything is kept.
+_INJECTED = re.compile(r"<(system-reminder|local-command-stdout|command-message)\b[^>]*>.*?(</\1\s*>|\Z)", re.S)
+# Wrappers the client or hooks embed in text; removed from assistant replies before any cut.
+_ASSISTANT_INJECTED = re.compile(
+    r"<(system-reminder|local-command-stdout|local-command-stderr|local-command-caveat|command-message|"
+    r"command-name|command-args|task-notification|bash-input|bash-stdout|bash-stderr|"
+    r"user-prompt-submit-hook|ci-monitor-event|side-sessions-event)\b[^>]*>.*?(</\1\s*>|\Z)", re.S)
+_AUTOMATED = ("<task-notification", "<side-sessions-event", "<ci-monitor-event", "<local-command",
+              "<bash-stdout", "<bash-input", "[artifact comment", "[request interrupted")
+
+
+def head_tail(text: str, limit: int, tail: int) -> str:
+    """Bounded excerpt that keeps the end too: a pasted document often ends with the instruction."""
+    if len(text) <= limit:
+        return text
+    return text[:limit - tail - 7] + "\n[...]\n" + text[-tail:]
+
+
+def _prompt_text(d: dict, limit: int = 4000) -> str:
+    c = (d.get("message") or {}).get("content")
+    images = 0
+    if isinstance(c, list):
+        images = sum(1 for b in c if isinstance(b, dict) and b.get("type") == "image")
+        c = "\n".join(b.get("text") or "" for b in c if isinstance(b, dict) and b.get("type") == "text")
+    text = _INJECTED.sub(" ", c or "").strip()  # strip before truncating
+    if not text and images:
+        text = "[image]"
+    return head_tail(text, limit, 1000)
+
+
+def _is_human_prompt(d: dict) -> bool:
+    if d.get("isMeta") or d.get("toolUseResult") is not None:
+        return False
+    if d.get("isCompactSummary") or d.get("isVisibleInTranscriptOnly"):
+        return False  # compaction summaries are machine-written
+    c = (d.get("message") or {}).get("content")
+    if isinstance(c, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c):
+        return False
+    if not isinstance(c, (str, list)):
+        return False
+    return not _prompt_text(d).lower().startswith(_AUTOMATED)
+
+
+def _is_interrupt(d: dict) -> bool:
+    c = (d.get("message") or {}).get("content")
+    if isinstance(c, list):
+        c = " ".join(b.get("text") or "" for b in c if isinstance(b, dict) and b.get("type") == "text")
+    return isinstance(c, str) and c.lstrip().lower().startswith("[request interrupted")
+
+
+def transcript_files(projects_dir: Path) -> Iterator[tuple[Path, str | None]]:
+    """Yield (path, subagent agentType or None) for every transcript."""
+    for p in sorted(projects_dir.glob("*/*.jsonl")):
+        yield p, None
+    for p in sorted(projects_dir.glob("*/*/subagents/**/*.jsonl")):
+        yield p, _meta(p).get("agentType") or "unknown"
+
+
+def _meta(p: Path) -> dict:
+    meta = p.with_suffix(".meta.json")
+    try:
+        d = json.loads(meta.read_text()) if meta.exists() else {}
+    except (OSError, ValueError):
+        d = {}
+    return d if isinstance(d, dict) else {}
+
+
+_LAUNCH_TOOLS = {"Agent", "Task", "Workflow"}
+
+
+def call_key(msg_id, request_id, session_id, chain, record_uuid) -> tuple:
+    """One API response. Lines of one response share message id and request id."""
+    if request_id:
+        return (msg_id, request_id)
+    if msg_id:
+        return (msg_id, None, session_id)  # message ids are only trusted within a session
+    return (None, None, chain, record_uuid)
+
+
+def _usage(u: dict) -> tuple[Usage, bool]:
+    cc = u.get("cache_creation")
+    if isinstance(cc, dict):
+        cw5 = cc.get("ephemeral_5m_input_tokens") or 0
+        cw1 = cc.get("ephemeral_1h_input_tokens") or 0
+        ttl_known = True
+    else:
+        cw5, cw1, ttl_known = u.get("cache_creation_input_tokens") or 0, 0, False
+    return Usage(input=u.get("input_tokens") or 0, cache_write_5m=cw5, cache_write_1h=cw1,
+                 cache_read=u.get("cache_read_input_tokens") or 0, output=u.get("output_tokens") or 0), ttl_known
+
+
+@dataclass(frozen=True)
+class Link:
+    parent: str | None  # parentUuid, or logicalParentUuid across a compaction
+    prompt_id: str | None
+    human: bool  # a human prompt record
+    kind: str  # "human" | "user" | "assistant" | "compact" | "interrupt" | "other"
+    msg_id: str | None = None  # assistant records: message id, to gather all text of one response
+    cwd: str | None = None  # the record's own working directory
+
+
+def _components(path: str) -> list[str]:
+    return [c for c in path.split("/") if c]
+
+
+def _match_end(project: str, cwd: str) -> int | None:
+    """Number of cwd components up to the end of the first match of ``project``, or None.
+
+    An absolute path matches that directory and its descendants. A bare name ("my-repo") or
+    relative path ("code/my-repo") matches any directory whose path contains those whole
+    components in sequence, and its descendants. Matching is on path components and is
+    case-sensitive: "/work" does not match "/work-copy" or "/homework".
+    """
+    want, have = _components(project), _components(cwd)
+    if not want:
+        return None
+    if project.startswith("/") or project.startswith("~"):
+        if project.startswith("~"):
+            want = _components(str(Path(project).expanduser()))
+        return len(want) if have[:len(want)] == want else None
+    for i in range(len(have) - len(want) + 1):
+        if have[i:i + len(want)] == want:
+            return i + len(want)
+    return None
+
+
+def project_matches(project: str | None, cwd: str | None) -> bool:
+    """The --project rule. A record with no cwd is uncertain and never matches."""
+    return project is None or (cwd is not None and _match_end(project, cwd) is not None)
+
+
+def project_roots(project: str, cwds) -> list[str]:
+    """The distinct directories a --project value selects in this data (more than one = ambiguous)."""
+    roots = set()
+    for cwd in cwds:
+        if cwd:
+            n = _match_end(project, cwd)
+            if n is not None:
+                roots.add("/" + "/".join(_components(cwd)[:n]))
+    return sorted(roots)
+
+
+ANTECEDENT_KEEP = 2000
+
+
+def related_dirs(a: str | None, b: str | None) -> bool:
+    """Same project for context purposes: equal, or one inside the other. Unknown is not a change."""
+    if a is None or b is None:
+        return True
+    ca, cb = _components(a), _components(b)
+    n = min(len(ca), len(cb))
+    return ca[:n] == cb[:n]
+
+
+def _context(links: dict, texts: dict, chain: str, start: str | None, cwd0: str | None) -> tuple:
+    """What came just before a prompt, by parentUuid: (previous human prompt uuid, reply fragments, stop).
+
+    The walk goes up from the prompt's parent. The reply is every text fragment, as
+    (text, cwd) in order, of the nearest assistant response with text; the caller drops the
+    fragments from an unrelated directory and says so. The previous prompt is the nearest human prompt above,
+    whether or not it was billed. The walk stops, returning what it found so far, at a
+    compaction, an interrupt marker, a record in an unrelated directory (a project change),
+    or a missing record (a resumed file without its history, or another session's record).
+    """
+    seen, u, frags = set(), start, None
+    while u and u not in seen and len(seen) < 100_000:
+        seen.add(u)
+        rec = links.get(u)
+        if rec is None:
+            return None, frags or [], "broken link"
+        if rec.kind == "compact":
+            return None, frags or [], "compaction"
+        if rec.kind == "interrupt":
+            return None, frags or [], "interrupt"
+        in_reply = rec.kind == "assistant" and (chain, rec.msg_id) in texts
+        if in_reply and frags is None:  # one response: judged fragment by fragment, not as a record
+            frags = list(texts[(chain, rec.msg_id)])
+        elif not in_reply and not related_dirs(cwd0, rec.cwd):
+            return None, frags or [], "project change"
+        if rec.human:
+            return u, frags or [], "previous prompt"
+        u = rec.parent
+    return None, frags or [], "start of session"
+
+
+def load(projects_dir: Path = DEFAULT_PROJECTS_DIR) -> Dataset:
+    calls: dict[tuple, Call] = {}
+    results: list[ToolResult] = []
+    events: list[Event] = []
+    files = bad = 0
+
+    agents: dict[str, AgentRun] = {}
+    links: dict[str, dict] = {}
+    launches: dict[str, list] = {}
+    launch_results: dict[tuple, str] = {}
+    texts: dict[tuple, list] = {}  # (chain, message id) -> [(text fragment, cwd)]
+    for path, agent_type in transcript_files(projects_dir):
+        files += 1
+        is_sub = agent_type is not None
+        tool_names: dict[str, str] = {}
+        project_fallback = path.parts[len(projects_dir.parts)]
+        run: AgentRun | None = None
+        if is_sub:
+            meta = _meta(path)
+            wf = path.parent.name if path.parent.parent.name == "workflows" else None
+            aid = path.stem[len("agent-"):] if path.stem.startswith("agent-") else None
+            run = agents[str(path)] = AgentRun(str(path), "", aid, agent_type, meta.get("toolUseId"), wf, None)
+        try:
+            fh = path.open(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    bad += 1
+                    continue
+                if not isinstance(d, dict):
+                    bad += 1
+                    continue
+                t = d.get("type")
+                ts = _ts(d.get("timestamp"))
+                sid = d.get("sessionId") or ""
+                chain = str(path) if is_sub else f"session:{sid or path}"
+                cwd = d.get("cwd") if isinstance(d.get("cwd"), str) and d.get("cwd") else None
+                project = cwd or project_fallback
+                if run is not None and not run.session_id and sid:
+                    run.session_id, run.prompt_id = sid, d.get("promptId")
+                if d.get("uuid"):
+                    human = not is_sub and t == "user" and ts is not None and _is_human_prompt(d)
+                    msg = d.get("message") if isinstance(d.get("message"), dict) else {}
+                    kind = ("human" if human else "compact" if (t == "system" and d.get("subtype") == "compact_boundary")
+                            else "interrupt" if t == "user" and _is_interrupt(d)
+                            else t if t in ("user", "assistant") else "other")
+                    links.setdefault(chain, {})[d["uuid"]] = Link(
+                        d.get("parentUuid") or d.get("logicalParentUuid"), d.get("promptId"), human, kind,
+                        msg.get("id") if t == "assistant" else None, cwd)
+
+                if t == "assistant":
+                    m = d.get("message") if isinstance(d.get("message"), dict) else {}
+                    blocks = [b for b in (m.get("content") or []) if isinstance(b, dict)]
+                    uses = [b for b in blocks if b.get("type") == "tool_use"]
+                    for b in uses:
+                        if b.get("id"):
+                            tool_names[b["id"]] = b.get("name") or "?"
+                            if b.get("name") in _LAUNCH_TOOLS and d.get("uuid"):
+                                sites = launches.setdefault(b["id"], [])
+                                if (chain, d["uuid"]) not in sites:
+                                    sites.append((chain, d["uuid"]))
+                    synthetic = m.get("model") == "<synthetic>" or bool(d.get("isApiErrorMessage"))
+                    if not is_sub and m.get("id") and not synthetic:  # client status/error text is not a reply
+                        text = "\n".join(b.get("text") or "" for b in blocks if b.get("type") == "text")
+                        # strip wrappers before any cut: a cut could drop an opening tag and keep a body
+                        text = _ASSISTANT_INJECTED.sub(" ", text).strip()[-ANTECEDENT_KEEP:]
+                        if text:  # every text fragment of one response, in order, with its own cwd
+                            parts = texts.setdefault((chain, m["id"]), [])
+                            if all(text != t for t, _ in parts):
+                                parts.append((text, cwd))
+                    u = m.get("usage")
+                    if not isinstance(u, dict) or m.get("model") == "<synthetic>" or ts is None:
+                        continue
+                    key = call_key(m.get("id"), d.get("requestId"), sid, chain, d.get("uuid"))
+                    usage, ttl_known = _usage(u)
+                    c = calls.get(key)
+                    if c is None:
+                        c = calls[key] = Call(
+                            key=key, ts=ts, chain=chain, session_id=sid, project=project,
+                            is_subagent=is_sub or bool(d.get("isSidechain")), agent_type=agent_type,
+                            model=normalize_model(m.get("model")), usage=usage,
+                            effort=d.get("effort"), git_branch=d.get("gitBranch"),
+                            entrypoint=d.get("entrypoint"), ttl_known=ttl_known, cwd=cwd, uuid=d.get("uuid"),
+                        )
+                    elif usage.output >= c.usage.output:
+                        c.usage, c.ttl_known = usage, ttl_known  # later line = final figures
+                    if usage.output >= c.usage.output:
+                        c.thinking_tokens = (u.get("output_tokens_details") or {}).get("thinking_tokens") or 0
+                        c.web_search_requests = (u.get("server_tool_use") or {}).get("web_search_requests") or 0
+                    if m.get("stop_reason"):
+                        c.stop_reason = m["stop_reason"]
+                    for b in uses:
+                        tid = b.get("id") or f"{key}:{len(c.tool_ids)}"
+                        if tid in c.tool_ids:
+                            continue  # same block seen in another line or file
+                        c.tool_ids.add(tid)
+                        if b.get("name"):
+                            c.tools.append(b["name"])
+                        if b.get("name") == "Bash":
+                            c.bash_cmds.append(_first_word((b.get("input") or {}).get("command")))
+
+                elif t == "user" and ts is not None:
+                    c = (d.get("message") or {}).get("content")
+                    tur = d.get("toolUseResult")
+                    if isinstance(tur, dict) and isinstance(c, list):
+                        tids = [b.get("tool_use_id") for b in c if isinstance(b, dict) and b.get("tool_use_id")]
+                        if len(tids) == 1:
+                            if isinstance(tur.get("runId"), str):
+                                launch_results[("run", tur["runId"])] = tids[0]
+                            if isinstance(tur.get("agentId"), str):
+                                launch_results[("agent", tur["agentId"])] = tids[0]
+                    if isinstance(c, list):
+                        for b in c:
+                            if isinstance(b, dict) and b.get("type") == "tool_result":
+                                results.append(ToolResult(
+                                    ts=ts, chain=chain, session_id=sid, project=project,
+                                    tool=tool_names.get(b.get("tool_use_id"), "?"),
+                                    chars=_result_chars(b.get("content")),
+                                    is_error=bool(b.get("is_error")), cwd=cwd,
+                                ))
+                    if not is_sub and _is_human_prompt(d):
+                        events.append(Event(ts, chain, sid, "prompt", {
+                            "text": _prompt_text(d), "uuid": d.get("uuid"), "prompt_id": d.get("promptId"),
+                            "parent": d.get("parentUuid")}, cwd))
+
+                elif t == "system" and ts is not None:
+                    st = d.get("subtype")
+                    if st == "compact_boundary":
+                        events.append(Event(ts, chain, sid, "compact", d.get("compactMetadata") or {}, cwd))
+                    elif st == "api_error":
+                        events.append(Event(ts, chain, sid, "api_error", {}, cwd))
+
+    for e in events:  # what came just before: "do both" may only make sense with it
+        if e.kind == "prompt":
+            prev, frags, stop = _context(links.get(e.chain, {}), texts, e.chain, e.detail.pop("parent", None), e.cwd)
+            e.detail["antecedent_parts"] = frags
+            e.detail["antecedent"] = "\n".join(t for t, c in frags if related_dirs(e.cwd, c))[-ANTECEDENT_KEEP:]
+            e.detail["previous_uuid"] = prev
+            e.detail["context_stop"] = stop
+    ordered = sorted(calls.values(), key=lambda c: c.ts)
+    return Dataset(ordered, results, events, files, bad, agents=agents, links=links, launches=launches,
+                   launch_results=launch_results)

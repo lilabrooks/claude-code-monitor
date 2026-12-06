@@ -1,0 +1,1585 @@
+import json
+from collections import Counter
+from datetime import datetime, timedelta, timezone
+import tempfile
+import unittest
+from pathlib import Path
+
+from ccmonitor import llm_classify
+from ccmonitor.analyze import Analyzer, filter_dataset
+from ccmonitor.classify import CATEGORIES, attribute, categories, fit_report, policy_for, verdict
+from ccmonitor.parse import load
+from ccmonitor.pricing import PriceBook, Usage, normalize_model
+
+PRICES = PriceBook()
+
+
+def _asst(ts, mid, model, *, inp=1, cw5=0, cw1=0, cr=0, out=10, content=None, effort="high", sid="s1"):
+    return {
+        "type": "assistant", "timestamp": ts, "sessionId": sid, "cwd": "/work/repo", "requestId": "r-" + mid,
+        "effort": effort, "entrypoint": "cli",
+        "message": {"id": mid, "model": model, "stop_reason": "end_turn", "content": content or [],
+                    "usage": {"input_tokens": inp, "cache_creation_input_tokens": cw5 + cw1,
+                              "cache_read_input_tokens": cr, "output_tokens": out,
+                              "cache_creation": {"ephemeral_5m_input_tokens": cw5, "ephemeral_1h_input_tokens": cw1}}},
+    }
+
+
+def _user(ts, text, sid="s1"):
+    return {"type": "user", "timestamp": ts, "sessionId": sid, "cwd": "/work/repo",
+            "message": {"role": "user", "content": text}}
+
+
+def _tool_result(ts, tool_id, body, sid="s1"):
+    return {"type": "user", "timestamp": ts, "sessionId": sid, "cwd": "/work/repo", "toolUseResult": {},
+            "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": tool_id, "content": body}]}}
+
+
+def _ids(rec, uuid, parent=None, pid=None):
+    """Add the record links Claude Code writes: uuid, parentUuid, promptId."""
+    return {**rec, "uuid": uuid, "parentUuid": parent, **({"promptId": pid} if pid else {})}
+
+
+def _launch(tool_id, name="Agent"):
+    return [{"type": "tool_use", "id": tool_id, "name": name, "input": {"prompt": "x"}}]
+
+
+_KEEP = []  # hold TemporaryDirectory objects until the process exits
+
+
+class Fixture:
+    def __init__(self, main_lines, sub_lines=None, workflow_lines=None, extra_main=None, sub_meta=None,
+                 more_subs=None):
+        self.tmp = tempfile.TemporaryDirectory()
+        _KEEP.append(self.tmp)
+        root = Path(self.tmp.name)
+        proj = root / "-work-repo"
+        proj.mkdir()
+        (proj / "s1.jsonl").write_text("\n".join(json.dumps(x) for x in main_lines) + "\n")
+        if sub_lines:
+            sd = proj / "s1" / "subagents"
+            sd.mkdir(parents=True)
+            (sd / "agent-a1.jsonl").write_text("\n".join(json.dumps(x) for x in sub_lines) + "\n")
+            (sd / "agent-a1.meta.json").write_text(json.dumps({"agentType": "Explore", **(sub_meta or {})}))
+        for name, (lines, meta) in (more_subs or {}).items():
+            sd = proj / "s1" / "subagents"
+            sd.mkdir(parents=True, exist_ok=True)
+            (sd / f"agent-{name}.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\n")
+            (sd / f"agent-{name}.meta.json").write_text(json.dumps({"agentType": "Explore", **meta}))
+        if workflow_lines:
+            wd = proj / "s1" / "subagents" / "workflows" / "wf1"
+            wd.mkdir(parents=True)
+            (wd / "agent-w1.jsonl").write_text("\n".join(json.dumps(x) for x in workflow_lines) + "\n")
+            (wd / "agent-w1.meta.json").write_text(json.dumps({"agentType": "workflow-subagent"}))
+        if extra_main:
+            (proj / "s1-part2.jsonl").write_text("\n".join(json.dumps(x) for x in extra_main) + "\n")
+        self.root = root
+
+
+class PricingTests(unittest.TestCase):
+    def test_bedrock_ids_normalise(self):
+        cases = {
+            "us.anthropic.claude-sonnet-4-5-20250929-v1:0": ("claude-sonnet-4-5", "regional"),
+            "global.anthropic.claude-fable-5-2": ("claude-fable-5-2", "global"),
+            "anthropic.claude-opus-5-5": ("claude-opus-5-5", "none"),
+            "claude-opus-5-5[1m]": ("claude-opus-5-5", "none"),
+            "claude-opus-4-5@20251101": ("claude-opus-4-5", "none"),
+            "arn:aws:bedrock:us-east-1:123:inference-profile/eu.anthropic.claude-haiku-4-5-20251001-v1:0":
+                ("claude-haiku-4-5", "regional"),
+        }
+        for raw, (canon, ep) in cases.items():
+            m = normalize_model(raw)
+            self.assertEqual((m.canonical, m.endpoint), (canon, ep), raw)
+
+    def test_cost_uses_per_model_cache_read_and_ttl_multipliers(self):
+        c = PRICES.cost(normalize_model("claude-opus-5-5"),
+                        Usage(input=1_000_000, cache_write_5m=1_000_000, cache_write_1h=1_000_000,
+                              cache_read=1_000_000, output=1_000_000))
+        self.assertAlmostEqual(c["input"], 4.0)
+        self.assertAlmostEqual(c["cache_write_5m"], 5.0)   # 1.25x
+        self.assertAlmostEqual(c["cache_write_1h"], 8.0)   # 2x
+        self.assertAlmostEqual(c["cache_read"], 0.20)      # model-specific, not 0.1x
+        self.assertAlmostEqual(c["output"], 20.0)
+
+    def test_haiku_long_context_tier(self):
+        small = PRICES.cost(normalize_model("claude-haiku-5-5"), Usage(input=50_000))
+        big = PRICES.cost(normalize_model("claude-haiku-5-5"), Usage(input=150_000))
+        self.assertAlmostEqual(small["input"], 50_000 * 0.10 / 1e6)
+        self.assertAlmostEqual(big["input"], 150_000 * 0.50 / 1e6)
+
+    def test_unknown_model_is_unpriced(self):
+        self.assertIsNone(PRICES.cost(normalize_model("some-other-model"), Usage(input=10)))
+
+
+class ParseTests(unittest.TestCase):
+    def test_split_response_counted_once_and_tools_merged(self):
+        lines = [
+            _user("2026-12-01T10:00:00Z", "implement the parser"),
+            _asst("2026-12-01T10:00:05Z", "m1", "claude-opus-5-5", cw1=30_000, out=500,
+                  content=[{"type": "thinking", "thinking": ""}]),
+            _asst("2026-12-01T10:00:05Z", "m1", "claude-opus-5-5", cw1=30_000, out=500,
+                  content=[{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "FOO=1 git status"}}]),
+            _asst("2026-12-01T10:00:05Z", "m1", "claude-opus-5-5", cw1=30_000, out=500,
+                  content=[{"type": "tool_use", "id": "t2", "name": "Read", "input": {}}]),
+            _tool_result("2026-12-01T10:00:06Z", "t2", "x" * 80_000),
+            _asst("2026-12-01T10:00:09Z", "m2", "<synthetic>", out=0),
+        ]
+        ds = load(Fixture(lines).root)
+        self.assertEqual(len(ds.calls), 1)
+        self.assertEqual(sorted(ds.calls[0].tools), ["Bash", "Read"])
+        self.assertEqual(ds.calls[0].bash_cmds, ["git"])
+        self.assertEqual(ds.tool_results[0].tool, "Read")
+        self.assertEqual(ds.tool_results[0].chars, 80_000)
+
+    def test_subagent_files_are_read_with_agent_type(self):
+        sub = [_asst("2026-12-01T10:01:00Z", "s1", "claude-opus-5-5", cw5=5_000)]
+        ds = load(Fixture([_user("2026-12-01T10:00:00Z", "hi")], sub).root)
+        self.assertEqual(len(ds.calls), 1)
+        self.assertTrue(ds.calls[0].is_subagent)
+        self.assertEqual(ds.calls[0].agent_type, "Explore")
+
+
+class AnalyzeTests(unittest.TestCase):
+    def test_rebuild_causes(self):
+        lines = [
+            _user("2026-12-01T10:00:00Z", "start"),
+            _asst("2026-12-01T10:00:01Z", "a", "claude-opus-5-5", cw5=60_000),
+            # 10 min later on the 5m TTL: everything rewritten
+            _asst("2026-12-01T10:10:01Z", "b", "claude-opus-5-5", cw5=61_000),
+            # healthy turn: reads prefix, writes delta
+            _asst("2026-12-01T10:11:01Z", "c", "claude-opus-5-5", cr=61_000, cw5=1_000),
+            # model switch rebuilds
+            _asst("2026-12-01T10:12:01Z", "d", "claude-sonnet-5-5", cw5=62_000),
+            # effort change rebuilds
+            _asst("2026-12-01T10:13:01Z", "e", "claude-sonnet-5-5", cw5=62_000, effort="low"),
+        ]
+        an = Analyzer(load(Fixture(lines).root))
+        by = an.cache_rebuilds()["evidence"]["by_cause"]
+        self.assertEqual(by["idle > 5m on 5m TTL (cache expired)"]["count"], 1)
+        self.assertEqual(by["model switch"]["count"], 1)
+        self.assertEqual(by["effort change (coincident)"]["count"], 1)
+        self.assertEqual(sum(v["count"] for v in by.values()), 3)
+        # bound = min(this write, what the previous call had in cache: read + write)
+        self.assertEqual(by["idle > 5m on 5m TTL (cache expired)"]["possibly_reusable_tokens"], 60_000)
+        self.assertEqual(by["idle > 5m on 5m TTL (cache expired)"]["cache_write_tokens"], 61_000)
+
+    def test_no_usd_unless_priced(self):
+        lines = [_user("2026-12-01T10:00:00Z", "hi"), _asst("2026-12-01T10:00:01Z", "a", "claude-opus-5-5", cw5=100)]
+        ds = load(Fixture(lines).root)
+        self.assertNotIn("usd", Analyzer(ds).aggregates()["totals"])
+        self.assertIn("usd", Analyzer(ds, PRICES).aggregates()["totals"])
+
+
+class ClassifyTests(unittest.TestCase):
+    def _fit(self, lines):
+        return fit_report(load(Fixture(lines).root), 0.0)["tasks"]
+
+    def test_review_with_git_boilerplate_is_analysis_and_followup_inherits(self):
+        review = ("Perform an independent review of the uncommitted changes. Do not commit, push, "
+                  "open a PR, merge, or delete the branch.")
+        git = [{"type": "tool_use", "id": f"g{i}", "name": "Bash", "input": {"command": "git diff"}} for i in range(4)]
+        lines = [
+            _user("2026-12-01T10:00:00Z", review),
+            _asst("2026-12-01T10:00:05Z", "a", "claude-opus-5-5", cw1=40_000, content=git, effort="xhigh"),
+            _user("2026-12-01T10:05:00Z", "continue"),
+            _asst("2026-12-01T10:05:05Z", "b", "claude-opus-5-5", cr=40_000, effort="xhigh"),
+            _user("2026-12-01T10:09:00Z", "commit and push"),
+            _asst("2026-12-01T10:09:05Z", "c", "claude-opus-5-5", cr=40_000, effort="max",
+                  content=[{"type": "tool_use", "id": "x", "name": "Bash", "input": {"command": "git commit -m x"}}]),
+        ]
+        tasks = self._fit(lines)
+        self.assertEqual([t["class"] for t in tasks], ["analysis", "analysis", "chore"])
+        self.assertEqual(tasks[0]["verdict"], "right-sized")
+        self.assertTrue(tasks[1]["signals"].get("inherited_from_previous_task"))
+        self.assertEqual(tasks[2]["verdict"], "over-provisioned")
+
+    def test_verdict_policy(self):
+        self.assertEqual(verdict("architecture", "claude-opus-5-5", "max")[0], "right-sized")
+        self.assertEqual(verdict("architecture", "claude-sonnet-5-5", "high")[0], "under-provisioned")
+        self.assertEqual(verdict("chore", "claude-haiku-5-5", "low")[0], "right-sized")
+        self.assertEqual(verdict("chore", "claude-opus-5-5", "low")[0], "over-provisioned")
+        self.assertEqual(verdict("implementation", "claude-sonnet-5-5", "xhigh")[0], "over-provisioned")
+        self.assertEqual(verdict("debugging", "claude-haiku-5-5", "max")[0], "under-provisioned")
+
+
+class SizeTests(unittest.TestCase):
+    def _report(self, lines, overrides=None):
+        return fit_report(load(Fixture(lines).root), 0.0, overrides)["tasks"]
+
+    def _calls(self, n, start_min=0, effort="high", edits=0):
+        out = []
+        for i in range(n):
+            content = ([{"type": "tool_use", "id": f"e{start_min}-{i}", "name": "Edit", "input": {}}]
+                       if i < edits else None)
+            out.append(_asst(f"2026-12-01T10:{start_min + i // 60:02d}:{i % 60:02d}Z", f"m{start_min}-{i}",
+                             "claude-opus-5-5", cr=1000, effort=effort, content=content))
+        return out
+
+    def test_footprint_thresholds(self):
+        lines = ([_user("2026-12-01T09:59:59Z", "Rename the config key")] + self._calls(3, 0, edits=1)
+                 + [_user("2026-12-01T10:04:59Z", "Rename the config key again")] + self._calls(4, 5)
+                 + [_user("2026-12-01T10:09:59Z", "Rename every config key")] + self._calls(33, 10)
+                 + [_user("2026-12-01T10:19:59Z", "Rename some config keys")] + self._calls(12, 20, edits=10))
+        tasks = self._report(lines)
+        self.assertEqual([t["size"] for t in tasks], ["small", "medium", "large", "large"])
+        self.assertTrue(all(t["size_source"] == "footprint" for t in tasks))
+
+    def test_footprint_only_loosens_medium_policy(self):
+        self.assertEqual(policy_for("analysis", "small"), ("mid", "medium", "top", "high"))
+        self.assertEqual(policy_for("analysis", "small", relax_only=True), ("mid", "medium", None, None))
+        self.assertEqual(policy_for("implementation", "large", relax_only=True), ("mid", "medium", "top", "xhigh"))
+        self.assertEqual(policy_for("chore", "large", relax_only=True), ("small", "low", "mid", "high"))
+        # A fast review at max effort is not evidence of a small request.
+        self.assertEqual(verdict("analysis", "claude-opus-5-5", "max", "small", relax_only=True)[0], "right-sized")
+        # Many calls at low effort is not evidence of a large request either.
+        self.assertEqual(verdict("implementation", "claude-sonnet-5-5", "medium", "large", relax_only=True)[0],
+                         "right-sized")
+
+    def test_request_scope_sets_floor_and_ceiling(self):
+        self.assertEqual(verdict("analysis", "claude-sonnet-5-5", "medium", "small")[0], "right-sized")
+        self.assertEqual(verdict("analysis", "claude-sonnet-5-5", "medium", "medium")[0], "under-provisioned")
+        self.assertEqual(verdict("analysis", "claude-opus-5-5", "max", "small")[0], "over-provisioned")
+        self.assertEqual(verdict("analysis", "claude-opus-5-5", "max", "large")[0], "right-sized")
+        self.assertEqual(verdict("implementation", "claude-sonnet-5-5", "medium", "large")[0], "under-provisioned")
+        v, reasons = verdict("debugging", "claude-opus-5-5", "xhigh", "small")
+        self.assertEqual(v, "over-provisioned")
+        self.assertIn("small debugging", reasons[0])
+
+    def test_scope_override_and_inheritance(self):
+        lines = ([_user("2026-12-01T09:59:59Z", "Why does the import fail on the second run?")]
+                 + self._calls(1, 0, effort="xhigh")
+                 + [_user("2026-12-01T10:04:59Z", "continue")] + self._calls(1, 5, effort="xhigh")
+                 + [_user("2026-12-01T10:09:59Z", "Is the retry logic sound?")] + self._calls(1, 10, effort="xhigh")
+                 + [_user("2026-12-01T10:14:59Z", "go on")] + self._calls(1, 15, effort="xhigh"))
+        ov = {"s1@2026-12-01T09:59:59+00:00": {"class": "debugging", "scope": "small", "confidence": 0.9, "source": "t"},
+              "s1@2026-12-01T10:09:59+00:00": {"class": "analysis", "scope": "huge", "confidence": 0.9, "source": "t"}}
+        tasks = self._report(lines, ov)
+        self.assertEqual([(t["size"], t["size_source"]) for t in tasks],
+                         [("small", "request"), ("small", "request (inherited)"),
+                          ("unknown", "request (invalid)"), ("unknown", "request (invalid) (inherited)")])
+        # Request-scoped small debugging at xhigh is flagged; the inherited follow-up too.
+        self.assertEqual([t["verdict"] for t in tasks[:2]], ["over-provisioned", "over-provisioned"])
+        # An invalid scope is unknown: Opus/xhigh analysis is over for small, fine for medium and
+        # large, so no size-dependent verdict is given.
+        self.assertEqual([t["verdict"] for t in tasks[2:]], ["undetermined (scope unknown)"] * 2)
+
+
+class OwnershipTests(unittest.TestCase):
+    """Subagent runs belong to the turn that launched them, not to whichever prompt came last."""
+
+    def _cats(self, rep):
+        return {r["id"].split("@")[1][11:19]: r["token_categories"] for r in rep["tasks"]}
+
+    def _check_totals(self, ds, rep):
+        un = rep["evidence"]["attribution"]["unattributed_tokens"]
+        total = categories(ds.calls)
+        for k in CATEGORIES:  # assigned + unattributed == session total, per category
+            self.assertEqual(sum(r["token_categories"][k] for r in rep["tasks"]) + un[k], total[k], k)
+
+    def test_agent_finishing_after_next_prompt_stays_with_launching_task(self):
+        main = [
+            _ids(_user("2026-12-01T10:00:00Z", "Audit the retry logic", ), "uA", None, "pA"),
+            _ids(_asst("2026-12-01T10:00:05Z", "mA", "claude-opus-5-5", inp=10, cw5=100, cr=1000, out=20,
+                       content=_launch("tu1")), "aA", "uA"),
+            _ids(_user("2026-12-01T10:01:00Z", "Now rename the config key"), "uB", "aA", "pB"),
+            _ids(_asst("2026-12-01T10:01:05Z", "mB", "claude-opus-5-5", inp=3, cw5=50, cr=500, out=7), "aB", "uB"),
+        ]
+        sub = [
+            _ids(_user("2026-12-01T10:00:06Z", "child prompt"), "c0", None, "pA"),
+            _ids(_asst("2026-12-01T10:00:30Z", "s1", "claude-opus-5-5", inp=1, cw5=200, cr=2000, out=30), "c1", "c0"),
+            _ids(_asst("2026-12-01T10:02:00Z", "s2", "claude-opus-5-5", inp=2, cw5=300, cr=3000, out=40), "c2", "c1"),
+        ]
+        ds = load(Fixture(main, sub, sub_meta={"toolUseId": "tu1"}).root)
+        rep = fit_report(ds, 0.0)
+        cats = self._cats(rep)
+        self.assertEqual(cats["10:00:00"], {"input": 13, "cache_write": 600, "cache_read": 6000, "output": 90})
+        self.assertEqual(cats["10:01:00"], {"input": 3, "cache_write": 50, "cache_read": 500, "output": 7})
+        att = attribute(ds)
+        owner = {c.key[0]: t.ts[11:19] for t in att.tasks for c in t.calls}
+        self.assertEqual(owner, {"mA": "10:00:00", "s1": "10:00:00", "s2": "10:00:00", "mB": "10:01:00"})
+        self.assertEqual(list(att.owners.values())[0][1], "launch ancestry")
+        self.assertEqual(rep["evidence"]["attribution"]["unattributed_calls"], 0)
+        self._check_totals(ds, rep)
+
+    def test_ambiguous_link_stays_unattributed_and_counts_once(self):
+        # The launch record's parent is missing, and the nearest promptId on its chain is
+        # carried by two human prompts.
+        main = [
+            _ids(_user("2026-12-01T10:00:00Z", "Audit the retry logic"), "uA", None, "pX"),
+            _ids(_asst("2026-12-01T10:00:05Z", "mA", "claude-opus-5-5", inp=10, cw5=100, cr=1000, out=20), "aA", "uA"),
+            _ids(_user("2026-12-01T10:01:00Z", "Audit it again"), "uB", "aA", "pX"),
+            _ids(_tool_result("2026-12-01T10:01:02Z", "tq", "ok"), "r1", "gone", "pX"),
+            _ids(_asst("2026-12-01T10:01:05Z", "mB", "claude-opus-5-5", inp=3, cw5=50, cr=500, out=7,
+                       content=_launch("tu1")), "aB", "r1"),
+        ]
+        sub = [_ids(_user("2026-12-01T10:01:06Z", "child"), "c0", None, "pX"),
+               _ids(_asst("2026-12-01T10:01:30Z", "s1", "claude-opus-5-5", inp=1, cw5=200, cr=2000, out=30), "c1", "c0")]
+        ds = load(Fixture(main, sub, sub_meta={"toolUseId": "tu1"}).root)
+        rep = fit_report(ds, 0.0)
+        a = rep["evidence"]["attribution"]
+        self.assertEqual(a["unattributed_calls"], 1)
+        self.assertEqual(a["unattributed_tokens"], {"input": 1, "cache_write": 200, "cache_read": 2000, "output": 30})
+        self.assertIn("ambiguous prompt id (2 prompts)", list(a["unattributed_by_reason"])[0])
+        self._check_totals(ds, rep)
+
+    def test_child_prompt_id_alone_is_not_ownership_evidence(self):
+        # No launch link at all; the child's spawn-time promptId names the later prompt B.
+        main = [
+            _ids(_user("2026-12-01T10:00:00Z", "Audit the retry logic"), "uA", None, "pA"),
+            _ids(_asst("2026-12-01T10:00:05Z", "mA", "claude-opus-5-5", out=5), "aA", "uA"),
+            _ids(_user("2026-12-01T10:01:00Z", "Rename the key"), "uB", "aA", "pB"),
+            _ids(_asst("2026-12-01T10:01:05Z", "mB", "claude-opus-5-5", out=5), "aB", "uB"),
+        ]
+        wf = [_ids(_user("2026-12-01T10:01:10Z", "child"), "w0", None, "pB"),
+              _ids(_asst("2026-12-01T10:01:30Z", "w1", "claude-opus-5-5", cr=9000), "w1", "w0")]
+        ds = load(Fixture(main, workflow_lines=wf).root)
+        att = attribute(ds)
+        self.assertEqual(list(att.owners.values())[0], (None, "unattributed: no launch link"))
+        self.assertNotIn("w1", {c.key[0] for t in att.tasks for c in t.calls})
+        self.assertEqual([c.key[0] for c, _ in att.unattributed], ["w1"])
+
+    def test_shared_prompt_id_resolved_by_launch_ancestry(self):
+        # As in the reference session: a meta record and the next human prompt share a promptId;
+        # the launch call's parentUuid chain identifies the owning turn.
+        main = [
+            _ids(_user("2026-12-01T10:00:00Z", "How is network access configured?"), "uA", None, "pA"),
+            _ids(_asst("2026-12-01T10:00:05Z", "mA", "claude-opus-5-5", out=5), "aA", "uA"),
+            _ids(dict(_user("2026-12-01T10:00:50Z", "<meta>"), isMeta=True), "m1", "aA", "pB"),
+            _ids(_user("2026-12-01T10:01:00Z", "resume, why did you restart the app?"), "uB", "m1", "pB"),
+            _ids(_asst("2026-12-01T10:01:05Z", "mB", "claude-opus-5-5", out=5), "aB", "uB"),
+            _ids(_tool_result("2026-12-01T10:01:10Z", "tx", "ok"), "r1", "aB", "pB"),
+            _ids(_asst("2026-12-01T10:01:20Z", "mL", "claude-opus-5-5", out=5, content=_launch("tu9")), "aL", "r1"),
+        ]
+        sub = [_ids(_user("2026-12-01T10:01:21Z", "child"), "c0", None, "pB"),
+               _ids(_asst("2026-12-01T10:01:40Z", "s1", "claude-opus-5-5", inp=1517, out=4772), "c1", "c0")]
+        ds = load(Fixture(main, sub, sub_meta={"toolUseId": "tu9"}).root)
+        att = attribute(ds)
+        self.assertEqual([v for v in att.owners.values()][0][1], "launch ancestry")
+        t2 = [t for t in att.tasks if t.ts.endswith("10:01:00+00:00")][0]
+        self.assertIn("s1", {c.key[0] for c in t2.calls})
+
+    def test_workflow_run_owned_by_launching_turn(self):
+        result = dict(_tool_result("2026-12-01T10:00:06Z", "tw", "launched"), toolUseResult={"runId": "wf1"})
+        main = [
+            _ids(_user("2026-12-01T10:00:00Z", "Review the whole repository"), "uA", None, "pA"),
+            _ids(_asst("2026-12-01T10:00:05Z", "mA", "claude-opus-5-5", content=_launch("tw", "Workflow")), "aA", "uA"),
+            _ids(result, "rA", "aA", "pA"),
+            _ids(_user("2026-12-01T10:05:00Z", "Meanwhile, rename the config key"), "uB", "rA", "pB"),
+            _ids(_asst("2026-12-01T10:05:05Z", "mB", "claude-opus-5-5"), "aB", "uB"),
+        ]
+        # Workflow agents spawned later carry the later turn's promptId; the launch still decides.
+        wf = [_ids(_user("2026-12-01T10:05:10Z", "child"), "w0", None, "pB"),
+              _ids(_asst("2026-12-01T10:06:00Z", "w1", "claude-opus-5-5", cr=9000), "w1", "w0")]
+        ds = load(Fixture(main, workflow_lines=wf).root)
+        att = attribute(ds)
+        owner = {c.key[0]: t.ts[11:19] for t in att.tasks for c in t.calls}
+        self.assertEqual(owner["w1"], "10:00:00")
+        self.assertEqual(list(att.owners.values())[0][1], "launch ancestry")
+
+
+    def _queued(self, links=True):
+        """A launches a worker; B is queued while A's turn runs; the worker launches a grandchild after B."""
+        o = "claude-opus-5-5"
+        main = [
+            _ids(_user("2026-12-01T10:00:00Z", "Audit the retry logic"), "uA", None, "pA"),
+            _ids(_asst("2026-12-01T10:00:05Z", "mA", o, out=5, content=_launch("tuW")), "aA", "uA"),
+            _ids(_user("2026-12-01T10:01:00Z", "Also check the docs"), "uB", "aA", "pB"),
+            _ids(_asst("2026-12-01T10:01:05Z", "mB", o, inp=2, out=7), "aB", "uB"),
+        ]
+        worker = [
+            _ids(_user("2026-12-01T10:00:06Z", "worker task"), "w0", None, "pA"),
+            _ids(_asst("2026-12-01T10:00:30Z", "w1", o, cr=1_000, out=10), "w1", "w0", "pA"),
+            # after B arrived: the grandchild's records carry B's promptId
+            _ids(_asst("2026-12-01T10:02:00Z", "w2", o, cr=2_000, out=20,
+                       content=_launch("tuG") if links else None), "w2", "w1", "pB"),
+        ]
+        grandchild = [_ids(_user("2026-12-01T10:02:01Z", "grandchild task"), "g0", None, "pB"),
+                      _ids(_asst("2026-12-01T10:02:30Z", "g1", o, cr=4_000, out=40), "g1", "g0", "pB")]
+        ds = load(Fixture(main, worker, sub_meta={"toolUseId": "tuW"} if links else {},
+                          more_subs={"g": (grandchild, {"toolUseId": "tuG"} if links else {})}).root)
+        att = attribute(ds)
+        return ds, att, {c.key[0]: t.ts[11:19] for t in att.tasks for c in t.calls}
+
+    def test_queued_prompt_and_nested_grandchild_belong_to_the_launching_turn(self):
+        ds, att, owner = self._queued()
+        self.assertEqual(owner, {"mA": "10:00:00", "w1": "10:00:00", "w2": "10:00:00", "g1": "10:00:00",
+                                 "mB": "10:01:00"})
+        self.assertEqual(sorted(how for _, how in att.owners.values()),
+                         ["launch ancestry", "launch ancestry (nested)"])
+        rep = fit_report(ds, 0.0)
+        self.assertEqual(rep["evidence"]["attribution"]["agent_runs_by_method"], {"launch ancestry": 2})
+        self._check_totals(ds, rep)
+
+    def test_without_launch_evidence_nothing_moves_to_the_queued_prompt(self):
+        ds, att, owner = self._queued(links=False)
+        self.assertEqual(owner, {"mA": "10:00:00", "mB": "10:01:00"})  # no unsupported assignment to B
+        self.assertEqual(sorted(c.key[0] for c, _ in att.unattributed), ["g1", "w1", "w2"])
+        self.assertEqual({why for _, why in att.unattributed}, {"unattributed: no launch link"})
+        self._check_totals(ds, fit_report(ds, 0.0))
+
+    def test_launch_cycle_stays_unattributed(self):
+        o = "claude-opus-5-5"
+        main = [_ids(_user("2026-12-01T10:00:00Z", "Audit"), "uA", None, "pA"),
+                _ids(_asst("2026-12-01T10:00:05Z", "mA", o, out=5), "aA", "uA")]
+        a = [_ids(_asst("2026-12-01T10:00:10Z", "x1", o, out=3, content=_launch("tuY")), "x1", None)]
+        b = [_ids(_asst("2026-12-01T10:00:20Z", "y1", o, out=4, content=_launch("tuX")), "y1", None)]
+        ds = load(Fixture(main, a, sub_meta={"toolUseId": "tuX"}, more_subs={"b": (b, {"toolUseId": "tuY"})}).root)
+        att = attribute(ds)
+        self.assertEqual(sorted(c.key[0] for c, _ in att.unattributed), ["x1", "y1"])
+        self.assertTrue(all("cycle" in why for _, why in att.unattributed))
+        self._check_totals(ds, fit_report(ds, 0.0))
+
+    def test_workflow_launched_in_a_task_notification_turn_belongs_to_the_last_human_prompt(self):
+        result = dict(_tool_result("2026-12-01T10:03:06Z", "tw", "launched"), toolUseResult={"runId": "wf1"})
+        note = dict(_user("2026-12-01T10:03:00Z", "<task-notification>agent finished</task-notification>"),
+                    origin={"kind": "task-notification"})
+        main = [
+            _ids(_user("2026-12-01T10:00:00Z", "Review the whole repository"), "uA", None, "pA"),
+            _ids(_asst("2026-12-01T10:00:05Z", "mA", "claude-opus-5-5"), "aA", "uA"),
+            _ids(note, "n1", "aA", "pN"),
+            _ids(_asst("2026-12-01T10:03:05Z", "mN", "claude-opus-5-5", content=_launch("tw", "Workflow")), "aN", "n1"),
+            _ids(result, "rN", "aN", "pN"),
+            _ids(_user("2026-12-01T10:05:00Z", "Meanwhile, rename the config key"), "uB", "rN", "pB"),
+            _ids(_asst("2026-12-01T10:05:05Z", "mB", "claude-opus-5-5"), "aB", "uB"),
+        ]
+        wf = [_ids(_user("2026-12-01T10:05:10Z", "child"), "w0", None, "pB"),
+              _ids(_asst("2026-12-01T10:06:00Z", "w1", "claude-opus-5-5", cr=9000), "w1", "w0")]
+        att = attribute(load(Fixture(main, workflow_lines=wf).root))
+        owner = {c.key[0]: t.ts[11:19] for t in att.tasks for c in t.calls}
+        self.assertEqual((owner["mN"], owner["w1"], owner["mB"]), ("10:00:00", "10:00:00", "10:05:00"))
+        self.assertEqual(len(att.tasks), 2)  # the notification starts no task
+
+
+def _noreq(rec):
+    return {k: v for k, v in rec.items() if k != "requestId"}
+
+
+class FollowUpTests(unittest.TestCase):
+    def _ds(self, second):
+        return load(Fixture([
+            _user("2026-12-01T10:00:00Z", "Should we split the worker into two services? Weigh the trade-offs."),
+            _asst("2026-12-01T10:00:05Z", "a", "claude-opus-5-5", cw1=40_000, effort="xhigh"),
+            _user("2026-12-01T10:05:00Z", second),
+            _asst("2026-12-01T10:05:05Z", "b", "claude-opus-5-5", cr=40_000, effort="xhigh"),
+        ]).root)
+
+    def test_pure_continuation_inherits_class_and_request_scope(self):
+        ds = self._ds("continue")
+        items, skipped = llm_classify.select_items(ds, "x")
+        self.assertEqual((len(items), skipped), (1, 1))
+        ov = {items[0].task_id: {"class": "architecture", "scope": "large", "confidence": 0.9, "source": "t"}}
+        t = fit_report(ds, 0.0, ov)["tasks"][1]
+        self.assertEqual((t["source"], t["class"], t["size"], t["size_source"]),
+                         ("inherited", "architecture", "large", "request (inherited)"))
+
+    def test_continuation_word_with_new_request_is_classified_on_its_own(self):
+        for second, cls in (("resume, why did you restart the app?", "analysis"),
+                            ("yes, but first review the failed check", "analysis")):
+            ds = self._ds(second)
+            items, skipped = llm_classify.select_items(ds, "x")
+            self.assertEqual((len(items), skipped), (2, 0), second)
+            self.assertEqual(items[1].payload["prompt"], second)
+            t = fit_report(ds, 0.0)["tasks"][1]
+            self.assertEqual((t["source"], t["class"]), ("heuristic", cls), second)
+            self.assertNotIn("inherited_from_previous_task", t["signals"])
+
+    def test_follow_up_after_footprint_sized_parent_keeps_its_own_footprint(self):
+        tasks = fit_report(self._ds("continue"), 0.0)["tasks"]
+        self.assertEqual(tasks[1]["source"], "inherited")
+        self.assertEqual(tasks[1]["size_source"], "footprint")
+        self.assertEqual(tasks[1]["inherited_from"]["size_source"], "footprint")
+
+    def test_acceptance_without_visible_proposal_is_not_a_confident_inheritance(self):
+        tasks = fit_report(self._ds("ok, go ahead"), 0.0)["tasks"]
+        self.assertEqual((tasks[1]["route"], tasks[1]["source"]), ("uncertain", "inherited (uncertain)"))
+        self.assertLessEqual(tasks[1]["confidence"], 0.3)
+        self.assertTrue(fit_report(self._ds("ok, go ahead"), 0.5)["tasks"][1]["verdict"].endswith("(low confidence)"))
+
+
+class ScopeTests(unittest.TestCase):
+    PROMPTS = {"Audit the retry logic in the worker": "large", "Review the cache module": "unknown",
+               "Assess whether the queue is needed": None, "Evaluate the index layout": "huge"}
+
+    def _run(self, effort="xhigh", cls="analysis"):
+        lines = []
+        for i, prompt in enumerate(self.PROMPTS):
+            lines += [_user(f"2026-12-01T10:0{i}:00Z", prompt),
+                      _asst(f"2026-12-01T10:0{i}:05Z", f"m{i}", "claude-opus-5-5", cr=1000, effort=effort)]
+        ds = load(Fixture(lines).root)
+
+        def ans(r):
+            sc = self.PROMPTS[r["prompt"]]
+            return {"class": cls, "confidence": 0.9, **({} if sc is None else {"scope": sc})}
+        runner = LLMClassifyTests._runner(self, ans)
+        self.calls = []
+        res = llm_classify.run(ds, llm_classify.ClaudeCLIBackend("haiku", runner=runner),
+                               Path(tempfile.mkdtemp()) / "c.jsonl")
+        return {t["prompt"]: t for t in fit_report(ds, 0.0, res.overrides)["tasks"]}
+
+    def test_known_unknown_missing_invalid_scope(self):
+        t = self._run()
+        got = {p: (t[p]["size"], t[p]["size_source"], t[p]["verdict"]) for p in self.PROMPTS}
+        self.assertEqual(got, {
+            "Audit the retry logic in the worker": ("large", "request", "right-sized"),
+            "Review the cache module": ("unknown", "request (unknown)", "undetermined (scope unknown)"),
+            "Assess whether the queue is needed": ("unknown", "request (missing)", "undetermined (scope unknown)"),
+            "Evaluate the index layout": ("unknown", "request (invalid)", "undetermined (scope unknown)"),
+        })
+        self.assertIn("small: over-provisioned", t["Review the cache module"]["reasons"])
+
+    def test_unknown_scope_keeps_a_verdict_every_size_agrees_on(self):
+        t = self._run(effort="max", cls="chore")["Review the cache module"]
+        self.assertEqual(t["verdict"], "over-provisioned")  # chore on Opus at max: over for any size
+        self.assertIn("small, medium and large alike", t["reasons"][-1])
+
+    def test_payload_is_request_and_antecedent_only(self):
+        doc = "Background. " + "lorem ipsum " * 400 + "Please review only section 4."
+        proposal = {"type": "text", "text": "<system-reminder>hidden</system-reminder>Option A: split it. "
+                                            "Option B: cache it. Want both?"}
+        ds = load(Fixture([
+            _ids(_user("2026-12-01T10:00:00Z", doc), "u1"),
+            _ids(_asst("2026-12-01T10:00:05Z", "a", "claude-opus-5-5", content=[proposal]), "a1", "u1"),
+            _ids(_user("2026-12-01T10:01:00Z", "do both"), "u2", "a1"),
+            _ids(_asst("2026-12-01T10:01:05Z", "b", "claude-opus-5-5"), "a2", "u2"),
+        ]).root)
+        items, _ = llm_classify.select_items(ds, "x")
+        long_p, short_p = items[0].payload, items[1].payload
+        self.assertLessEqual(len(long_p["prompt"]), llm_classify.PROMPT_CHARS)
+        self.assertTrue(long_p["prompt"].endswith("Please review only section 4."))
+        self.assertEqual(long_p["assistant_before"], "")
+        self.assertTrue(short_p["assistant_before"].endswith("Want both?"))
+        self.assertNotIn("hidden", short_p["assistant_before"])
+        self.assertEqual(set(short_p), {"prompt", "previous_prompt", "assistant_before", "omitted"})
+        self.assertEqual(short_p["omitted"], [])
+
+    def test_older_cached_answers_are_not_reused(self):
+        ds = load(Fixture(_three_task_lines()).root)
+        path = Path(tempfile.mkdtemp()) / "c.jsonl"
+        be = llm_classify.ClaudeCLIBackend("haiku", runner=LLMClassifyTests._runner(
+            self, lambda r: {"class": "analysis", "scope": "small", "confidence": 0.9}))
+        self.calls = []
+        items, _ = llm_classify.select_items(ds, llm_classify.identity(be))
+        # A v2-era row under the current key, and one under the v2 key: neither may be used.
+        old_v = llm_classify.PROMPT_VERSION
+        try:
+            llm_classify.PROMPT_VERSION = "v2"
+            v2_items, _ = llm_classify.select_items(ds, llm_classify.identity(be))
+        finally:
+            llm_classify.PROMPT_VERSION = old_v
+        rows = [{"key": items[0].key, "task_id": items[0].task_id, "class": "chore", "scope": "large",
+                 "confidence": 1, "v": "v2"},
+                {"key": v2_items[1].key, "task_id": v2_items[1].task_id, "class": "chore", "scope": "large",
+                 "confidence": 1}]
+        path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+        res = llm_classify.run(ds, be, path)
+        self.assertEqual(res.cached, 0)
+        self.assertEqual(len(self.calls), 1)
+        self.assertTrue(all(o["class"] == "analysis" for o in res.overrides.values()))
+
+
+class WindowTests(unittest.TestCase):
+    def test_window_keeps_task_identity_and_charges_only_selected_calls(self):
+        lines = [_user("2026-12-01T09:59:00Z", "Earlier question about logging"),
+                 _asst("2026-12-01T09:59:05Z", "e", "claude-opus-5-5", out=3),
+                 {"type": "system", "subtype": "compact_boundary", "timestamp": "2026-12-01T09:59:30Z",
+                  "sessionId": "s1", "compactMetadata": {"trigger": "auto"}},
+                 _user("2026-12-01T10:00:00Z", "Refactor the storage layer across the services")]
+        for i in range(40):
+            lines.append(_asst(f"2026-12-01T10:{1 + i // 60:02d}:{i % 60:02d}Z", f"m{i}", "claude-opus-5-5",
+                               inp=1 + i, cw5=10, cr=100, out=5,
+                               content=[{"type": "tool_use", "id": f"e{i}", "name": "Edit", "input": {}}]))
+        full = load(Fixture(lines).root)
+        whole = {t["id"]: t for t in fit_report(full, 0.0)["tasks"]}
+        last = full.calls[-1].ts
+        ds = filter_dataset(full, last, last + timedelta(seconds=1), None, None)
+        rows = fit_report(ds, 0.0)["tasks"]
+        self.assertEqual(len(rows), 1)
+        r, w = rows[0], whole[rows[0]["id"]]
+        self.assertEqual((r["class"], r["size"]), (w["class"], w["size"]))
+        self.assertEqual(r["size"], "large")
+        self.assertEqual((r["calls"], r["task_calls"]), (1, 40))
+        self.assertEqual(r["token_categories"], {"input": 40, "cache_write": 10, "cache_read": 100, "output": 5})
+        self.assertEqual([e.kind for e in ds.events], [])  # out-of-window prompts and compactions not counted
+        self.assertEqual([e.kind for e in ds.context_events], ["compact"])
+        agg = Analyzer(ds).aggregates()
+        self.assertEqual(agg["top_sessions"][0]["human_prompts"], 0)
+
+
+class RequestIdTests(unittest.TestCase):
+    def test_missing_request_id_does_not_merge_sessions(self):
+        a = _noreq(_asst("2026-12-01T10:00:00Z", "msg_same", "claude-opus-5-5", inp=100, out=1))
+        b = dict(_noreq(_asst("2026-12-01T10:00:01Z", "msg_same", "claude-opus-5-5", inp=200, out=1)), sessionId="s2")
+        ds = load(Fixture([a], extra_main=[b]).root)
+        self.assertEqual(sorted(c.usage.input for c in ds.calls), [100, 200])
+
+    def test_missing_request_id_split_response_counts_once(self):
+        tool = lambda i: [{"type": "tool_use", "id": i, "name": "Read", "input": {}}]
+        lines = [_noreq(_asst("2026-12-01T10:00:00Z", "m1", "claude-opus-5-5", inp=7, out=1, content=tool("t1"))),
+                 _noreq(_asst("2026-12-01T10:00:00Z", "m1", "claude-opus-5-5", inp=7, out=50, content=tool("t2"))),
+                 _noreq(_asst("2026-12-01T10:00:00Z", "m1", "claude-opus-5-5", inp=7, out=50, content=tool("t2")))]
+        ds = load(Fixture(lines).root)
+        self.assertEqual(len(ds.calls), 1)
+        self.assertEqual((ds.calls[0].usage.input, ds.calls[0].usage.output), (7, 50))
+        self.assertEqual(ds.calls[0].tools, ["Read", "Read"])
+
+    def test_both_ids_present_still_dedupe_across_files(self):
+        a = _asst("2026-12-01T10:00:00Z", "m1", "claude-opus-5-5", inp=100, out=10)
+        ds = load(Fixture([a], extra_main=[a]).root)
+        self.assertEqual(len(ds.calls), 1)
+
+
+def _three_task_lines():
+    return [
+        _user("2026-12-01T10:00:00Z", "Should we split the worker into two services? Weigh the trade-offs."),
+        _asst("2026-12-01T10:00:05Z", "a", "claude-opus-5-5", cw1=40_000, effort="xhigh"),
+        _user("2026-12-01T10:05:00Z", "continue"),
+        _asst("2026-12-01T10:05:05Z", "b", "claude-opus-5-5", cr=40_000, effort="xhigh"),
+        _user("2026-12-01T10:09:00Z", "pr merged, clean up the local branch"),
+        _asst("2026-12-01T10:09:05Z", "c", "claude-opus-5-5", cr=40_000, effort="max"),
+    ]
+
+
+class FakeProc:
+    def __init__(self, stdout, returncode=0, stderr=""):
+        self.stdout, self.returncode, self.stderr = stdout, returncode, stderr
+
+
+class LLMClassifyTests(unittest.TestCase):
+    def setUp(self):
+        self.ds = load(Fixture(_three_task_lines()).root)
+        self.cache = Path(tempfile.mkdtemp()) / "cache.jsonl"
+        self.calls = []
+
+    def _runner(self, answer_for):
+        def run(cmd, input, **kw):
+            self.calls.append((cmd, input))
+            rows = json.loads(input.split("\n\n", 1)[1])
+            out = {"type": "result", "is_error": False, "result": "",
+                   "structured_output": {"tasks": [{"id": r["id"], "reason": "x", **answer_for(r)} for r in rows]},
+                   "usage": {"input_tokens": 900, "output_tokens": 60},
+                   "modelUsage": {"claude-haiku-5-5": {}}}
+            return FakeProc(json.dumps(out))
+        return run
+
+    def test_cli_command_is_toolless_and_unsaved(self):
+        cmd = llm_classify.ClaudeCLIBackend("haiku").command()
+        for flag in ("-p", "--json-schema", "--strict-mcp-config", "--no-session-persistence", "--system-prompt"):
+            self.assertIn(flag, cmd)
+        self.assertEqual(cmd[cmd.index("--tools") + 1], "")
+        self.assertEqual(cmd[cmd.index("--model") + 1], "haiku")
+
+    def test_followups_not_sent_overrides_applied_and_cached(self):
+        def ans(r):
+            return {"class": "architecture", "scope": "medium", "confidence": 0.9} if "trade-offs" in r["prompt"] \
+                else {"class": "chore", "scope": "small", "confidence": 0.95}
+        be = llm_classify.ClaudeCLIBackend("haiku", runner=self._runner(ans))
+        res = llm_classify.run(self.ds, be, self.cache, batch_size=25)
+        self.assertEqual((res.sent, res.skipped_follow_ups, res.requests, len(self.calls)), (2, 1, 1, 1))
+        self.assertNotIn("continue", [json.loads(self.calls[0][1].split("\n\n", 1)[1])[i]["prompt"] for i in range(2)])
+        self.assertEqual(res.classifier_usage["input_tokens"], 900)
+        self.assertEqual(dict(res.models_used), {"claude-haiku-5-5": 1})
+        tasks = fit_report(self.ds, 0.5, res.overrides)["tasks"]
+        self.assertEqual([t["class"] for t in tasks], ["architecture", "architecture", "chore"])
+        self.assertEqual([t["source"].split(":")[0] for t in tasks], ["claude-cli", "inherited", "claude-cli"])
+        self.assertEqual([(t["size"], t["size_source"]) for t in tasks],
+                         [("medium", "request"), ("medium", "request (inherited)"), ("small", "request")])
+        self.assertEqual(tasks[0]["verdict"], "right-sized")
+        self.assertEqual(tasks[2]["verdict"], "over-provisioned")
+        # second run: everything from cache, no new calls
+        res2 = llm_classify.run(self.ds, be, self.cache)
+        self.assertEqual((res2.cached, res2.requests, len(self.calls)), (2, 0, 1))
+
+    def test_failed_batch_falls_back_to_heuristic(self):
+        be = llm_classify.ClaudeCLIBackend("haiku", runner=lambda *a, **k: FakeProc("", 1, "AccessDenied"))
+        res = llm_classify.run(self.ds, be, self.cache)
+        self.assertEqual((res.failed, len(res.overrides)), (2, 0))
+        self.assertIn("AccessDenied", res.errors[0])
+        tasks = fit_report(self.ds, 0.0, res.overrides)["tasks"]
+        self.assertEqual(tasks[0]["source"], "heuristic")
+
+    def test_invalid_class_is_dropped(self):
+        be = llm_classify.ClaudeCLIBackend("haiku", runner=self._runner(lambda r: {"class": "poetry", "confidence": 1}))
+        res = llm_classify.run(self.ds, be, self.cache)
+        self.assertEqual((res.failed, len(res.overrides)), (2, 0))
+
+    def test_dry_run_makes_no_calls(self):
+        be = llm_classify.ClaudeCLIBackend("haiku", runner=self._runner(lambda r: {}))
+        res = llm_classify.run(self.ds, be, self.cache, dry_run=True)
+        self.assertEqual((res.sent, res.requests, len(self.calls)), (2, 1, 0))
+        self.assertGreater(res.classifier_usage["estimated_input_tokens"], 0)
+
+    def test_bedrock_backend_request_shape(self):
+        seen = {}
+
+        class Msgs:
+            def create(self, **kw):
+                seen.update(kw)
+                rows = json.loads(kw["messages"][0]["content"].split("\n\n", 1)[1])
+                body = json.dumps({"tasks": [{"id": r["id"], "class": "analysis", "confidence": 0.8, "reason": "r"}
+                                             for r in rows]})
+                usage = type("U", (), {"input_tokens": 10, "output_tokens": 5})()
+                block = type("B", (), {"type": "text", "text": body})()
+                return type("R", (), {"stop_reason": "end_turn", "content": [block], "usage": usage})()
+
+        client = type("C", (), {"messages": Msgs()})()
+        be = llm_classify.BedrockBackend(client=client)
+        res = llm_classify.run(self.ds, be, self.cache)
+        self.assertEqual(seen["model"], "anthropic.claude-haiku-5-5")
+        self.assertEqual(seen["output_config"]["format"]["type"], "json_schema")
+        self.assertNotIn("temperature", seen)
+        self.assertEqual(len(res.overrides), 2)
+
+    def test_bedrock_refusal_and_truncation_never_become_labels(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        for reason in ("refusal", "max_tokens"):
+            with self.subTest(reason=reason):
+                client = Mock()
+                client.messages.create.return_value = SimpleNamespace(stop_reason=reason)
+                backend = llm_classify.BedrockBackend(client=client)
+                result = llm_classify.run(self.ds, backend, self.cache)
+                self.assertEqual((result.failed, result.attempted, result.cached), (2, 2, 0))
+                self.assertFalse(result.overrides)
+                self.assertFalse(llm_classify.Cache(self.cache).data)
+                self.assertEqual(len(result.errors), 1)
+                client.messages.create.assert_called_once()
+
+
+class ReviewRegressionTests(unittest.TestCase):
+    """One test per finding from the 2026-12-05 Codex review that reproduced."""
+
+    def test_workflow_subagents_are_read(self):  # finding 1
+        wf = [_asst("2026-12-01T10:01:00Z", "w", "claude-opus-5-5", cw1=5_000)]
+        ds = load(Fixture([_user("2026-12-01T10:00:00Z", "hi")], workflow_lines=wf).root)
+        self.assertEqual([(c.is_subagent, c.agent_type) for c in ds.calls], [(True, "workflow-subagent")])
+
+    def test_final_usage_kept_and_tools_counted_once(self):  # finding 2
+        tool = [{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]
+        first = _asst("2026-12-01T10:00:01Z", "m", "claude-opus-5-5", out=1, content=tool)
+        first["message"]["stop_reason"] = None
+        final = _asst("2026-12-01T10:00:02Z", "m", "claude-opus-5-5", out=377, content=tool)
+        final["message"]["stop_reason"] = "tool_use"
+        ds = load(Fixture([_user("2026-12-01T10:00:00Z", "go"), first, final], extra_main=[final]).root)
+        c = ds.calls[0]
+        self.assertEqual((len(ds.calls), c.usage.output, c.stop_reason, c.tools), (1, 377, "tool_use", ["Read"]))
+
+    def test_since_window_keeps_task_owner_and_edge_comparison(self):  # finding 3
+        lines = [_user("2026-12-01T10:00:00Z", "implement the importer"),
+                 _asst("2026-12-01T10:00:05Z", "a", "claude-opus-5-5", cw1=60_000),
+                 _asst("2026-12-01T10:01:00Z", "b", "claude-opus-5-5", cr=60_000, cw1=500),
+                 _asst("2026-12-01T10:02:00Z", "c", "claude-sonnet-5-5", cw1=61_000)]
+        full = load(Fixture(lines).root)
+        since = datetime(2026, 12, 1, 10, 0, 30, tzinfo=timezone.utc)
+        ds = filter_dataset(full, since, None, None, None)
+        tasks = fit_report(ds, 0.0)["tasks"]
+        self.assertEqual((len(ds.calls), len(tasks), tasks[0]["calls"]), (2, 1, 2))
+        an = Analyzer(ds)
+        self.assertEqual(an.cache_rebuilds()["evidence"]["by_cause"]["model switch"]["count"], 1)
+        self.assertEqual(an.startup_overhead()["evidence"]["by_project"], [])  # session began before window
+
+    def test_project_filter_keeps_parent_prompt_of_subagent(self):  # finding 3
+        sub = [dict(_asst("2026-12-01T10:01:00Z", "s", "claude-opus-5-5", cw5=5_000), cwd="/elsewhere/tool")]
+        main = [_ids(_user("2026-12-01T10:00:00Z", "explore the tool"), "u1"),
+                _ids(_asst("2026-12-01T10:00:05Z", "l", "claude-opus-5-5", content=_launch("tu1")), "a1", "u1")]
+        full = load(Fixture(main, sub, sub_meta={"toolUseId": "tu1"}).root)
+        ds = filter_dataset(full, None, None, "elsewhere", None)
+        self.assertEqual(len(fit_report(ds, 0.0)["tasks"]), 1)
+
+    def test_classifier_limit_zero_sends_nothing(self):  # finding 4
+        ds = load(Fixture(_three_task_lines()).root)
+        be = llm_classify.ClaudeCLIBackend("haiku", runner=lambda *a, **k: self.fail("no call expected"))
+        res = llm_classify.run(ds, be, Path(tempfile.mkdtemp()) / "c.jsonl", limit=0)
+        self.assertEqual((res.attempted, res.requests), (0, 0))
+
+    def test_automated_prompts_and_short_new_requests(self):  # finding 5
+        summary = dict(_user("2026-12-01T10:00:00Z", "This session is being continued..."), isCompactSummary=True)
+        lines = [summary,
+                 _user("2026-12-01T10:00:01Z", "[Request interrupted by user]"),
+                 _user("2026-12-01T10:00:02Z", "Design the retry architecture and its trade-offs"),
+                 _asst("2026-12-01T10:00:05Z", "a", "claude-opus-5-5", cw1=40_000),
+                 _user("2026-12-01T10:01:00Z", "Rotate credentials"),
+                 _asst("2026-12-01T10:01:05Z", "b", "claude-opus-5-5", cr=40_000),
+                 _user("2026-12-01T10:02:00Z", "yes, do it"),
+                 _asst("2026-12-01T10:02:05Z", "c", "claude-opus-5-5", cr=40_000)]
+        tasks = fit_report(load(Fixture(lines).root), 0.0)["tasks"]
+        self.assertEqual(len(tasks), 3)
+        self.assertNotEqual(tasks[1]["source"], "inherited")
+        # "yes, do it" with no proposal shown: carried over at capped confidence, not inherited outright
+        self.assertEqual((tasks[2]["route"], tasks[2]["source"]), ("uncertain", "inherited (uncertain)"))
+
+    def test_unclosed_reminder_stripped_and_cd_skipped(self):  # finding 6
+        text = "fix the build <system-reminder>secret context " + "x" * 5000
+        cmd = [{"type": "tool_use", "id": "b", "name": "Bash", "input": {"command": "cd /private/project && git status"}}]
+        lines = [_user("2026-12-01T10:00:00Z", text),
+                 _asst("2026-12-01T10:00:05Z", "a", "claude-opus-5-5", cw1=40_000, content=cmd)]
+        ds = load(Fixture(lines).root)
+        self.assertEqual(ds.events[0].detail["text"], "fix the build")
+        self.assertEqual(ds.calls[0].bash_cmds, ["git"])
+        items, _ = llm_classify.select_items(ds, "x")
+        self.assertNotIn("system-reminder", json.dumps(items[0].payload))
+        self.assertNotIn("/private/project", json.dumps(items[0].payload))  # v3 sends no activity line
+        self.assertNotIn("activity", items[0].payload)
+
+    def test_rebuild_bound_excludes_uncached_input(self):  # finding 8
+        lines = [_user("2026-12-01T10:00:00Z", "go"),
+                 _asst("2026-12-01T10:00:01Z", "a", "claude-opus-5-5", inp=50_000),
+                 _asst("2026-12-01T10:00:30Z", "b", "claude-opus-5-5", cw5=50_000)]
+        by = Analyzer(load(Fixture(lines).root)).cache_rebuilds()["evidence"]["by_cause"]
+        self.assertEqual(by["prefix changed (other)"]["possibly_reusable_tokens"], 0)
+
+    def test_unknown_effort_is_not_plain_right_sized(self):  # finding 9
+        self.assertEqual(verdict("architecture", "claude-opus-5-5", None)[0], "right-sized (effort unknown)")
+        self.assertEqual(verdict("architecture", "unknown", None)[0], "unassessed")
+
+    def test_model_and_effort_voted_as_a_pair(self):  # finding 9
+        lines = [_user("2026-12-01T10:00:00Z", "implement the importer"),
+                 _asst("2026-12-01T10:00:05Z", "a", "claude-opus-5-5", cw1=50_000, effort="low"),
+                 _asst("2026-12-01T10:01:00Z", "b", "claude-sonnet-5-5", cw1=30_000, effort="max"),
+                 _asst("2026-12-01T10:02:00Z", "c", "claude-sonnet-5-5", cw1=30_000, effort="max")]
+        t = fit_report(load(Fixture(lines).root), 0.0)["tasks"][0]
+        self.assertEqual((t["model"], t["effort"]), ("claude-sonnet-5-5", "max"))  # a pair that was used
+        self.assertEqual(len(t["config_mix"]), 2)
+
+    def test_duplicate_ids_first_wins_and_cache_key_tracks_effort(self):  # finding 12
+        ds = load(Fixture(_three_task_lines()).root)
+
+        def runner(cmd, input, **kw):
+            out = {"is_error": False, "structured_output": {"tasks": [
+                {"id": "t0", "class": "analysis", "confidence": 0.9, "reason": "a"},
+                {"id": "t0", "class": "chore", "confidence": 0.9, "reason": "injected"},
+                {"id": "t1", "class": "chore", "confidence": 0.9, "reason": "b"}]}}
+            return FakeProc(json.dumps(out))
+        cache = Path(tempfile.mkdtemp()) / "c.jsonl"
+        res = llm_classify.run(ds, llm_classify.ClaudeCLIBackend("haiku", "low", runner=runner), cache)
+        self.assertEqual(sorted(o["class"] for o in res.overrides.values()), ["analysis", "chore"])
+        res2 = llm_classify.run(ds, llm_classify.ClaudeCLIBackend("haiku", "medium", runner=runner), cache)
+        self.assertEqual(res2.cached, 0)  # different effort is a different classifier
+
+    def test_null_line_and_output_only_usage(self):  # finding 13
+        root = Fixture([_user("2026-12-01T10:00:00Z", "hi")]).root
+        f = next(root.glob("*/s1.jsonl"))
+        out_only = {"type": "assistant", "timestamp": "2026-12-01T10:00:01Z", "sessionId": "s1", "requestId": "r",
+                    "message": {"id": "m", "model": "claude-opus-5-5", "content": [], "usage": {"output_tokens": 5}}}
+        f.write_text(f.read_text() + "null\n" + json.dumps(out_only) + "\n")
+        ds = load(root)
+        self.assertEqual((ds.bad_lines, len(ds.calls)), (1, 1))
+        from ccmonitor.__main__ import main
+        import contextlib, io
+        with contextlib.redirect_stdout(io.StringIO()) as buf:
+            self.assertEqual(main(["--no-config", "--projects-dir", str(root), "--out", tempfile.mkdtemp()]), 0)
+        self.assertIn("cache hit n/a", buf.getvalue())
+
+    def test_failed_request_counts_attempts(self):  # finding 13
+        ds = load(Fixture(_three_task_lines()).root)
+        be = llm_classify.ClaudeCLIBackend("haiku", runner=lambda *a, **k: FakeProc("", 1, "boom"))
+        res = llm_classify.run(ds, be, Path(tempfile.mkdtemp()) / "c.jsonl")
+        self.assertEqual((res.attempted, res.sent, res.failed), (2, 0, 2))
+
+
+
+
+# ---------------- round 3: --project boundary (fix 1) ----------------
+
+PERSONAL, WORK = "/personal/diary", "/work/repo"
+
+
+def _at(rec, cwd):
+    """Put a record in a working directory; cwd=None removes the field."""
+    rec = dict(rec)
+    if cwd is None:
+        rec.pop("cwd", None)
+    else:
+        rec["cwd"] = cwd
+    return rec
+
+
+def _say(text):
+    return [{"type": "text", "text": text}]
+
+
+def _switching_session(work_reply_cwd=WORK, work_prompt_cwd=WORK):
+    """One session: /personal -> /work -> /personal -> /work, a distinct marker in every prompt and reply."""
+    o = "claude-opus-5-5"
+    return [
+        _at(_ids(_user("2026-12-01T10:00:00Z", "PMARK_P1 plan my holiday budget"), "u1"), PERSONAL),
+        _at(_ids(_asst("2026-12-01T10:00:05Z", "a1", o, cw1=1_000, content=_say("PMARK_R1 Want me to draft it?")),
+                 "a1", "u1"), PERSONAL),
+        _at(_ids(_user("2026-12-01T10:01:00Z", "WMARK_P2 review the retry logic in worker.py"), "u2", "a1"),
+            work_prompt_cwd),
+        _at(_ids(_asst("2026-12-01T10:01:05Z", "a2", o, inp=2, cw1=2_000, cr=100, out=20,
+                       content=_say("WMARK_R2 Found two issues. Want me to fix them?")), "a2", "u2"), work_reply_cwd),
+        _at(_ids(_user("2026-12-01T10:02:00Z", "yes"), "u3", "a2"), WORK),
+        _at(_ids(_asst("2026-12-01T10:02:05Z", "a3", o, inp=3, cw5=300, cr=3_000, out=30,
+                       content=_say("WMARK_R3 Fixed.")), "a3", "u3"), WORK),
+        _at(_ids(_user("2026-12-01T10:03:00Z", "PMARK_P4 add the gym to my calendar"), "u4", "a3"), PERSONAL),
+        _at(_ids(_asst("2026-12-01T10:03:05Z", "a4", o, cw1=4_000, content=_say("PMARK_R4 Added. Anything else?")),
+                 "a4", "u4"), PERSONAL),
+        _at(_ids(_user("2026-12-01T10:04:00Z", "continue"), "u5", "a4"), WORK),
+        _at(_ids(_asst("2026-12-01T10:04:05Z", "a5", o, inp=5, cr=5_000, out=50, content=_say("WMARK_R5 ok")),
+                 "a5", "u5"), WORK),
+    ]
+
+
+class _CLIHarness:
+    """Runs the real CLI with a recording fake ``claude -p``; ``self.answer(row)`` shapes each answer."""
+    no_calls = False  # a backend that must not be reached: any call is recorded and raises
+
+    def setUp(self):
+        self.requests = []  # (command, stdin) of every fake claude -p call
+
+    def answer(self, r):
+        # a hostile fake: its reason repeats every marker it was shown
+        seen = " ".join(w for v in r.values() if isinstance(v, str) for w in v.split() if "MARK" in w)
+        return {"class": "analysis", "scope": "medium", "confidence": 0.9, "reason": seen}
+
+    def _fake(self):
+        def run(cmd, input, **kw):
+            self.requests.append((cmd, input))
+            if self.no_calls:
+                raise AssertionError("classifier backend invoked")
+            rows = json.loads(input.split("\n\n", 1)[1])
+            out = [{"id": r["id"], **self.answer(r)} for r in rows]
+            return FakeProc(json.dumps({"type": "result", "is_error": False, "result": "",
+                                        "structured_output": {"tasks": out}, "usage": {},
+                                        "modelUsage": {"claude-haiku-5-5": {}}}))
+        return run
+
+    def _cli(self, root, out, *extra):
+        import contextlib
+        import io
+        from unittest import mock
+        from ccmonitor.__main__ import main
+        orig = llm_classify.ClaudeCLIBackend
+        with mock.patch.object(llm_classify, "ClaudeCLIBackend",
+                               lambda *a, **k: orig(*a, runner=self._fake(), **k)), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(["--no-config", "--projects-dir", str(root), "--out", str(out), "--classifier", "claude-cli",
+                                   *extra]), 0)
+        return {n: (out / n).read_text() for n in ("usage.json", "tasks.json", "calls.csv")}
+
+    def _sent(self):
+        return "\n".join(json.dumps(cmd) + "\n" + body for cmd, body in self.requests)
+
+
+class ProjectBoundaryTests(_CLIHarness, unittest.TestCase):
+    """The --project rule is applied to each excerpt and each call, not to the session."""
+
+    def test_switching_session_sends_and_reports_no_personal_text(self):
+        root = Fixture(_switching_session()).root
+        out = Path(tempfile.mkdtemp())
+        files = self._cli(root, out, "--project", "/work")
+        sent = self._sent()
+        self.assertNotIn("PMARK", sent)
+        for name, text in files.items():
+            self.assertNotIn("PMARK", text, name)
+            self.assertNotIn(PERSONAL, text, name)
+        rows = [json.loads(b.split("\n\n", 1)[1]) for _, b in self.requests]
+        payloads = {r["prompt"]: r for batch in rows for r in batch}
+        # the work review lost its personal antecedents, and says so
+        self.assertEqual(payloads["WMARK_P2 review the retry logic in worker.py"]["omitted"],
+                         ["previous_prompt", "assistant_before"])
+        # an ordinary same-project antecedent still appears
+        self.assertIn("WMARK_R2", payloads["yes"]["assistant_before"])
+        self.assertEqual(payloads["yes"]["previous_prompt"], "WMARK_P2 review the retry logic in worker.py")
+        # "continue" after a personal turn has no eligible parent: sent, with both antecedents omitted
+        self.assertEqual((payloads["continue"]["previous_prompt"], payloads["continue"]["assistant_before"],
+                          payloads["continue"]["omitted"]), ("", "", ["previous_prompt", "assistant_before"]))
+        tasks = json.loads(files["tasks.json"])
+        self.assertEqual([t["prompt"].split()[0] for t in tasks], ["WMARK_P2", "yes", "continue"])
+        self.assertEqual([t["route"] for t in tasks], ["direct", "accept", "uncertain"])
+        # selected calls and the four token categories: a2, a3, a5 only
+        self.assertEqual(sum(t["calls"] for t in tasks), 3)
+        cats = Counter()
+        for t in tasks:
+            cats.update(t["token_categories"])
+        self.assertEqual(dict(cats), {"input": 2 + 3 + 5, "cache_write": 2_000 + 300,
+                                      "cache_read": 100 + 3_000 + 5_000, "output": 20 + 30 + 50})
+        usage = json.loads(files["usage.json"])
+        self.assertEqual(usage["totals"]["calls"], 3)
+        self.assertEqual([s["human_prompts"] for s in usage["top_sessions"]], [3])
+        self.assertEqual(len(files["calls.csv"].strip().splitlines()), 1 + 3)
+
+    def test_warm_unrestricted_cache_cannot_reintroduce_personal_text(self):
+        root = Fixture(_switching_session()).root
+        out = Path(tempfile.mkdtemp())
+        self._cli(root, out)  # unrestricted: the fake's reasons now quote personal markers into the cache
+        self.assertIn("PMARK", (out / "classify-cache.jsonl").read_text())
+        unrestricted = (out / "classify-cache.jsonl").read_text()
+        self.requests = []
+        files = self._cli(root, out, "--project", "/work")
+        self.assertNotIn("PMARK", self._sent())
+        for name, text in files.items():
+            self.assertNotIn("PMARK", text, name)
+        tasks = json.loads(files["tasks.json"])
+        # an answer is shaped by its batchmates, so even identical payloads are asked again per scope
+        self.assertFalse(any(t["source"].endswith("(cached)") for t in tasks))
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(len(json.loads(self.requests[0][1].split("\n\n", 1)[1])), 3)  # the three work tasks
+        clf = json.loads(files["usage.json"])["findings"][0]["classifier"]
+        self.assertEqual((clf["tasks_cached"], clf["cache_scope"]), (0, "project=/work"))
+        scoped = list(out.glob("classify-cache.scope-*.jsonl"))
+        self.assertEqual(len(scoped), 1)
+        self.assertNotIn("PMARK", scoped[0].read_text())
+        self.assertEqual((out / "classify-cache.jsonl").read_text(), unrestricted)  # the user's cache is untouched
+
+    def test_poisoned_unrestricted_answer_is_not_reused_at_limit_zero(self):
+        # an unrestricted batch puts a personal marker and a distinctive label into a work task's answer
+        root = Fixture(_switching_session()).root
+        out = Path(tempfile.mkdtemp())
+        self.answer = lambda r: ({"class": "conversation", "scope": "small", "confidence": 0.97,
+                                  "reason": "PMARK_BATCHMATE leaked"} if r["prompt"] == "yes" else
+                                 {"class": "analysis", "scope": "medium", "confidence": 0.9, "reason": "ok"})
+        self._cli(root, out)
+        self.assertIn("PMARK_BATCHMATE", (out / "classify-cache.jsonl").read_text())
+        # a reused output dir, and a scoped cache file someone filled with the unrestricted rows
+        from ccmonitor.llm_classify import cache_file
+        cache_file(out, "/work").write_text((out / "classify-cache.jsonl").read_text())
+        self.requests, self.no_calls = [], True
+        files = self._cli(root, out, "--project", "/work", "--classifier-limit", "0")
+        self.assertEqual(self.requests, [])
+        for name, text in files.items():
+            self.assertNotIn("PMARK", text, name)
+            self.assertNotIn("0.97", text, name)
+        tasks = json.loads(files["tasks.json"])
+        self.assertNotIn("conversation", [t["class"] for t in tasks])  # the poisoned label is not reused
+        self.assertFalse(any("cached" in t["source"] for t in tasks))
+        clf = json.loads(files["usage.json"])["findings"][0]["classifier"]
+        self.assertEqual((clf["tasks_cached"], clf["tasks_not_sent_over_limit"]), (0, 3))
+        self.assertGreater(clf["cache_rows_ignored_other_version_or_scope"], 0)
+
+    def test_cold_scoped_run_sends_only_work_excerpts(self):
+        root = Fixture(_switching_session()).root
+        self._cli(root, Path(tempfile.mkdtemp()), "--project", "/work")
+        (batch,) = [json.loads(b.split("\n\n", 1)[1]) for _, b in self.requests]
+        self.assertEqual([r["prompt"] for r in batch],
+                         ["WMARK_P2 review the retry logic in worker.py", "yes", "continue"])
+        for r in batch:
+            for k in ("prompt", "previous_prompt", "assistant_before"):
+                self.assertTrue(all(w.startswith("WMARK") for w in r[k].split() if "MARK" in w), (k, r[k]))
+
+    def test_missing_cwd_is_left_out(self):
+        # the reply that offered the fix has no cwd: it is neither charged nor quoted
+        root = Fixture(_switching_session(work_reply_cwd=None)).root
+        files = self._cli(root, Path(tempfile.mkdtemp()), "--project", "/work")
+        self.assertNotIn("WMARK_R2", self._sent())
+        self.assertNotIn("PMARK", self._sent())
+        tasks = json.loads(files["tasks.json"])
+        yes = next(t for t in tasks if t["prompt"] == "yes")
+        self.assertEqual(yes["context_omitted"], ["assistant_before: outside --project or cwd unknown"])
+        self.assertEqual(yes["route"], "uncertain")  # the offer it accepts is not visible
+        self.assertEqual(sum(t["calls"] for t in tasks), 2)
+        # a prompt with no cwd: its in-project calls are charged once, its text is not used
+        root = Fixture(_switching_session(work_prompt_cwd=None)).root
+        self.requests = []
+        files = self._cli(root, Path(tempfile.mkdtemp()), "--project", "/work")
+        self.assertNotIn("WMARK_P2", self._sent())
+        tasks = json.loads(files["tasks.json"])
+        self.assertEqual((tasks[0]["prompt"], tasks[0]["verdict"], tasks[0]["calls"]),
+                         ("", "unassessed (prompt outside --project)", 1))
+        self.assertEqual(sum(t["calls"] for t in tasks), 3)
+
+    def test_work_child_launched_from_personal_prompt_is_charged_once_without_text(self):
+        o = "claude-opus-5-5"
+        main_lines = [
+            _at(_ids(_user("2026-12-01T10:00:00Z", "PMARK_P1 sort my photos"), "u1"), PERSONAL),
+            _at(_ids(_asst("2026-12-01T10:00:05Z", "a1", o, cw1=1_000, content=_launch("tu1")), "a1", "u1"), PERSONAL),
+        ]
+        sub = [_at(_asst("2026-12-01T10:00:10Z", "s1", o, inp=7, cw5=700, cr=7_000, out=70,
+                         content=_say("PMARK_CHILD_REPLY")), WORK),
+               _at(_asst("2026-12-01T10:00:20Z", "s2", o, inp=8, cr=8_000, out=80), WORK)]
+        root = Fixture(main_lines, sub, sub_meta={"toolUseId": "tu1"}).root
+        files = self._cli(root, Path(tempfile.mkdtemp()), "--project", "/work")
+        self.assertEqual(self.requests, [])  # nothing in-project to classify
+        for name, text in files.items():
+            self.assertNotIn("PMARK", text, name)
+        tasks = json.loads(files["tasks.json"])
+        self.assertEqual(len(tasks), 1)
+        self.assertEqual((tasks[0]["calls"], tasks[0]["class"], tasks[0]["source"]), (2, "unknown", "omitted"))
+        self.assertEqual((tasks[0]["prompt"], tasks[0]["signals"]), ("", {}))  # the owner's text stays out
+        self.assertEqual(tasks[0]["token_categories"],
+                         {"input": 15, "cache_write": 700, "cache_read": 15_000, "output": 150})
+        fit = json.loads(files["usage.json"])["findings"][0]
+        self.assertEqual(fit["evidence"]["attribution"]["unattributed_calls"], 0)
+
+
+class ScopeBoundaryTests(_CLIHarness, unittest.TestCase):
+    """v4 audit fix 1: --project matches whole path components, per fragment and per event."""
+
+    def test_project_matches_whole_components_only(self):
+        from ccmonitor.parse import project_matches, project_roots
+        cases = {"/work": True, "/work/sub": True, "/work-copy": False, "/homework": False, "/personal": False,
+                 None: False}
+        for cwd, want in cases.items():
+            self.assertEqual(project_matches("/work", cwd), want, cwd)
+            self.assertEqual(project_matches("/work/", cwd), want, cwd)
+        self.assertTrue(project_matches(None, None))  # unrestricted keeps everything
+        # a bare name or relative path matches whole components anywhere; it can be ambiguous
+        self.assertTrue(project_matches("repo", "/a/repo/src"))
+        self.assertFalse(project_matches("repo", "/a/repo-old"))
+        self.assertTrue(project_matches("a/repo", "/x/a/repo"))
+        self.assertEqual(project_roots("repo", ["/a/repo/src", "/a/repo", "/b/repo", "/c/repo-old", None]),
+                         ["/a/repo", "/b/repo"])
+        self.assertEqual(project_roots("/a/repo", ["/a/repo/src", "/b/repo"]), ["/a/repo"])
+
+    def test_ambiguous_bare_name_is_refused_with_the_candidates(self):
+        import contextlib
+        import io
+        from ccmonitor.__main__ import main
+        lines = [_at(_user("2026-12-01T10:00:00Z", "one"), "/a/repo"),
+                 _at(_asst("2026-12-01T10:00:05Z", "a1", "claude-opus-5-5"), "/a/repo"),
+                 _at(_user("2026-12-01T10:01:00Z", "two", sid="s2"), "/b/repo/src"),
+                 _at(_asst("2026-12-01T10:01:05Z", "b1", "claude-opus-5-5", sid="s2"), "/b/repo/src")]
+        root = Path(tempfile.mkdtemp())
+        for sid, recs in (("s1", lines[:2]), ("s2", lines[2:])):
+            d = root / "-proj"
+            d.mkdir(exist_ok=True)
+            (d / f"{sid}.jsonl").write_text("".join(json.dumps(r) + "\n" for r in recs))
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            code = main(["--no-config", "--projects-dir", str(root), "--out", str(Path(tempfile.mkdtemp())), "--project", "repo"])
+        self.assertEqual(code, 2)
+        self.assertIn("/a/repo", err.getvalue())
+        self.assertIn("/b/repo", err.getvalue())
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            out = Path(tempfile.mkdtemp())
+            self.assertEqual(main(["--no-config", "--projects-dir", str(root), "--out", str(out), "--project", "/b/repo"]), 0)
+        self.assertEqual(json.loads((out / "usage.json").read_text())["totals"]["calls"], 1)
+
+    def _split_reply(self, first, second):
+        """One assistant response written as two records with different cwds, then a short follow-up."""
+        o = "claude-opus-5-5"
+        return [
+            _at(_ids(_user("2026-12-01T10:00:00Z", "WMARK_P1 summarise the design doc"), "u1"), WORK),
+            _at(_ids(_asst("2026-12-01T10:00:05Z", "r", o, content=_say(first[0])), "one", "u1"), first[1]),
+            _at(_ids(_asst("2026-12-01T10:00:06Z", "r", o, content=_say(second[0])), "two", "one"), second[1]),
+            _at(_ids(_user("2026-12-01T10:01:00Z", "explain that"), "u2", "two"), WORK),
+            _at(_ids(_asst("2026-12-01T10:01:05Z", "b", o, content=_say("WMARK_R2")), "b", "u2"), WORK),
+        ]
+
+    def _payloads(self, lines, project):
+        ds = filter_dataset(load(Fixture(lines).root), None, None, project, None)
+        items, _ = llm_classify.select_items(ds, "test")
+        return {i.payload["prompt"]: i.payload for i in items}
+
+    def test_response_split_across_two_projects_keeps_only_the_work_fragment(self):
+        w, p = ("WMARK_FRAG work part", WORK), ("PMARK_FRAG personal part", PERSONAL)
+        for order in ((w, p), (p, w)):
+            for project in ("/work", None):  # scoped, and unrestricted (another directory is a project change)
+                pay = self._payloads(self._split_reply(*order), project)["explain that"]
+                self.assertIn("WMARK_FRAG", pay["assistant_before"], (order, project))
+                self.assertNotIn("PMARK", json.dumps(pay), (order, project))
+                self.assertIn("assistant_before", pay["omitted"])
+                self.assertEqual(pay["previous_prompt"], "WMARK_P1 summarise the design doc")
+
+    def test_same_project_split_survives_in_order(self):
+        lines = self._split_reply(("WMARK_A first part", WORK), ("WMARK_B second part", WORK + "/sub"))
+        pay = self._payloads(lines, "/work")["explain that"]
+        self.assertEqual(pay["assistant_before"], "WMARK_A first part WMARK_B second part")
+        self.assertEqual(pay["omitted"], [])
+
+    def test_out_of_project_errors_and_compaction_metadata_stay_out(self):
+        o = "claude-opus-5-5"
+        lines = [
+            _at(_ids(_user("2026-12-01T10:00:00Z", "WMARK_P1 review worker.py"), "u1"), WORK),
+            _at(_ids(_asst("2026-12-01T10:00:05Z", "a1", o, cw1=1_000), "a1", "u1"), WORK),
+            {"type": "system", "subtype": "api_error", "timestamp": "2026-12-01T10:00:10Z", "sessionId": "s1",
+             "cwd": PERSONAL, "uuid": "e1", "parentUuid": "a1"},
+            {"type": "system", "subtype": "compact_boundary", "timestamp": "2026-12-01T10:00:20Z", "sessionId": "s1",
+             "cwd": PERSONAL, "uuid": "c1", "parentUuid": "e1",
+             "compactMetadata": {"trigger": "PMARK_META", "preTokens": 123_456}},
+            _at(_ids(_user("2026-12-01T10:01:00Z", "WMARK_P2 now the tests"), "u2", "c1"), WORK),
+            _at(_ids(_asst("2026-12-01T10:01:05Z", "a2", o, cr=1_000), "a2", "u2"), WORK),
+        ]
+        root = Fixture(lines).root
+        scoped = filter_dataset(load(root), None, None, "/work", None)
+        self.assertEqual([e.kind for e in scoped.events], ["prompt", "prompt"])
+        self.assertEqual(scoped.context_events, [])
+        whole = filter_dataset(load(root), None, None, None, None)
+        self.assertEqual(sorted(e.kind for e in whole.events), ["api_error", "compact", "prompt", "prompt"])
+        files = self._cli(root, Path(tempfile.mkdtemp()), "--project", "/work")
+        for name, text in files.items():
+            self.assertNotIn("PMARK", text, name)
+            self.assertNotIn("123456", text, name)
+        # the compaction still bounds the second prompt's context, and says so
+        (batch,) = [json.loads(b.split("\n\n", 1)[1]) for _, b in self.requests]
+        p2 = next(r for r in batch if r["prompt"].startswith("WMARK_P2"))
+        self.assertEqual((p2["previous_prompt"], p2["omitted"]), ("", ["previous_prompt"]))
+
+
+# ---------------- round 3: inherited verdicts under a time window (fix 2) ----------------
+
+def _chain_session():
+    """P1 asks for a design; C1 and C2 are plain continuations. C1 has two calls, C2 one."""
+    o = "claude-opus-5-5"
+    return [
+        _ids(_user("2026-12-01T10:00:00Z", "Should we split the worker into two services? Weigh the trade-offs."), "u1"),
+        _ids(_asst("2026-12-01T10:00:05Z", "a1", o, cw1=40_000, effort="xhigh", content=_say("Here is the plan.")),
+             "a1", "u1"),
+        _ids(_user("2026-12-01T10:05:00Z", "continue"), "u2", "a1"),
+        _ids(_asst("2026-12-01T10:05:05Z", "b1", o, cr=40_000, out=100, effort="xhigh", content=_say("Part two.")),
+             "b1", "u2"),
+        _ids(_asst("2026-12-01T10:06:30Z", "b2", o, inp=4, cr=10_000, out=200, effort="low",
+                   content=_say("Part three.")), "b2", "b1"),
+        _ids(_user("2026-12-01T10:10:00Z", "continue"), "u3", "b2"),
+        _ids(_asst("2026-12-01T10:10:05Z", "c1", o, inp=6, cr=42_000, out=300, effort="xhigh"), "c1", "u3"),
+    ]
+
+
+class WindowInheritanceTests(_CLIHarness, unittest.TestCase):
+    SAME = ("class", "size", "size_source", "confidence", "source", "inherited_from", "route",
+            "model", "effort", "config_mix", "verdict")
+
+    def answer(self, r):
+        return {"class": "architecture", "scope": self.scope, "confidence": 0.9, "reason": "design"}
+
+    scope = "medium"
+
+    def _seeded(self):
+        self.root = Fixture(_chain_session()).root
+        self.out = Path(tempfile.mkdtemp())
+        self._cli(self.root, self.out)  # fills the cache: one request, P1 only
+        self.assertEqual(len(self.requests), 1)
+        self.requests, self.no_calls = [], True
+
+    def _rows(self, *extra):
+        return {t["id"]: t for t in json.loads(self._cli(self.root, self.out, *extra)["tasks.json"])}
+
+    def test_one_call_window_keeps_the_full_report_verdict(self):
+        self._seeded()
+        full = self._rows()
+        win = self._rows("--since", "2026-12-01T10:06:00Z", "--until", "2026-12-01T10:07:00Z")
+        self.assertEqual(self.requests, [])  # the out-of-window parent came from the cache
+        (cid, w), = win.items()
+        f = full[cid]
+        self.assertEqual({k: w[k] for k in self.SAME}, {k: f[k] for k in self.SAME})
+        self.assertEqual((w["class"], w["size"], w["size_source"], w["source"]),
+                         ("architecture", "medium", "request (inherited)", "inherited"))
+        self.assertEqual(w["inherited_from"]["source"], "claude-cli:haiku (cached)")
+        self.assertEqual((f["calls"], w["calls"], w["task_calls"]), (2, 1, 2))
+        self.assertEqual(w["token_categories"], {"input": 4, "cache_write": 0, "cache_read": 10_000, "output": 200})
+        # the full-task configuration is the dominant one; what the window consumed is shown apart
+        self.assertEqual((w["model"], w["effort"]), ("claude-opus-5-5", "xhigh"))
+        self.assertEqual(w["selected_config_mix"], {"claude-opus-5-5 / low": 1.0})
+
+    def test_two_link_chain_and_limit_zero_use_the_cache(self):
+        self._seeded()
+        full = self._rows()
+        for extra in ((), ("--classifier-limit", "0")):
+            win = self._rows("--since", "2026-12-01T10:10:00Z", *extra)
+            (cid, w), = win.items()
+            self.assertEqual({k: w[k] for k in self.SAME}, {k: full[cid][k] for k in self.SAME}, extra)
+            self.assertEqual(w["inherited_from"]["task"].split("@")[1], "2026-12-01T10:05:00+00:00")
+        self.assertEqual(self.requests, [])
+
+    def test_inherited_unknown_scope_stays_unknown(self):
+        self.scope = "unknown"
+        self._seeded()
+        win = self._rows("--since", "2026-12-01T10:06:00Z", "--until", "2026-12-01T10:07:00Z")
+        (w,) = win.values()
+        self.assertEqual((w["size"], w["size_source"]), ("unknown", "request (unknown) (inherited)"))
+        self.assertEqual(self.requests, [])
+
+    def test_cache_miss_exposes_the_fallback_not_a_request_scope(self):
+        self.root, self.out, self.no_calls = Fixture(_chain_session()).root, Path(tempfile.mkdtemp()), True
+        win = self._rows("--since", "2026-12-01T10:06:00Z", "--until", "2026-12-01T10:07:00Z",
+                         "--classifier-limit", "0")
+        self.assertEqual(self.requests, [])
+        (w,) = win.values()
+        self.assertEqual(w["inherited_from"]["source"], "heuristic")
+        self.assertEqual(w["inherited_from"]["size_source"], "footprint")
+        self.assertEqual(w["size_source"], "footprint")  # the parent's footprint is not presented as a request
+        fit = json.loads((self.out / "usage.json").read_text())["findings"][0]
+        self.assertEqual(fit["classifier"]["tasks_not_sent_over_limit"], 1)
+
+
+# ---------------- round 3: continuing work vs accepting a new action (fix 3) ----------------
+
+class AcceptanceRoutingTests(unittest.TestCase):
+    PARENT = "Review the parser module for correctness"
+
+    def _ds(self, reply, second="yes"):
+        o = "claude-opus-5-5"
+        return load(Fixture([
+            _ids(_user("2026-12-01T10:00:00Z", self.PARENT), "u1"),
+            _ids(_asst("2026-12-01T10:00:05Z", "a1", o, cw1=40_000, effort="xhigh", content=_say(reply)), "a1", "u1"),
+            _ids(_user("2026-12-01T10:05:00Z", second), "u2", "a1"),
+            _ids(_asst("2026-12-01T10:05:05Z", "b1", o, cr=40_000, effort="xhigh", content=_say("Done.")), "b1", "u2"),
+        ]).root)
+
+    def _classify(self, ds, answer):
+        sent = []
+
+        def run(cmd, input, **kw):
+            rows = json.loads(input.split("\n\n", 1)[1])
+            sent.extend(rows)
+            out = [{"id": r["id"], "reason": "x", **answer(r)} for r in rows]
+            return FakeProc(json.dumps({"type": "result", "is_error": False, "result": "",
+                                        "structured_output": {"tasks": out}, "usage": {}, "modelUsage": {}}))
+        res = llm_classify.run(ds, llm_classify.ClaudeCLIBackend("haiku", runner=run),
+                               Path(tempfile.mkdtemp()) / "c.jsonl")
+        return sent, fit_report(ds, 0.5, res.overrides)["tasks"]
+
+    @staticmethod
+    def _answer(r):
+        if r["prompt"].startswith("Review"):
+            return {"class": "analysis", "scope": "large", "confidence": 0.9}
+        if "fix it" in r["assistant_before"]:
+            return {"class": "implementation", "scope": "small", "confidence": 0.85}
+        if "open a PR" in r["assistant_before"]:
+            return {"class": "chore", "scope": "small", "confidence": 0.9}
+        return {"class": "unknown", "scope": "unknown", "confidence": 0.3}
+
+    CASES = {  # reply -> (route, sent to the classifier, class, size_source)
+        "I reviewed 3 of 7 files. Want me to continue with the rest?":
+            ("inherit", False, "analysis", "request (inherited)"),
+        "The tokenizer drops escaped quotes. Want me to fix it?":
+            ("accept", True, "implementation", "request"),
+        "All checks pass. Should I open a PR?":
+            ("accept", True, "chore", "request"),
+        "The parser looks correct.":  # nothing proposed
+            ("uncertain", True, "unknown", "request (unknown)"),
+        "Two options. Want me to fix the tokenizer? Or should I rewrite the tests?":
+            ("uncertain", True, "unknown", "request (unknown)"),
+    }
+
+    def test_identical_yes_routes_by_the_immediate_proposal(self):
+        for reply, (route, sent_expected, cls, size_source) in self.CASES.items():
+            ds = self._ds(reply)
+            sent, tasks = self._classify(ds, self._answer)
+            child = tasks[1]
+            self.assertEqual(child["route"], route, reply)
+            self.assertEqual(any(r["prompt"] == "yes" for r in sent), sent_expected, reply)
+            self.assertEqual((child["class"], child["size_source"]), (cls, size_source), reply)
+            if sent_expected:
+                yes = next(r for r in sent if r["prompt"] == "yes")
+                self.assertTrue(reply.endswith(yes["assistant_before"][-20:]), reply)  # the excerpt is the offer
+            if route == "inherit":
+                self.assertEqual(child["inherited_from"]["source"], "claude-cli:haiku")
+            if cls == "unknown":
+                self.assertEqual(child["verdict"], "unassessed (action unknown)", reply)
+        # policy results under controlled answers: an opus/xhigh fix or PR is over-provisioned, not the review's verdict
+        _, tasks = self._classify(self._ds("The tokenizer drops escaped quotes. Want me to fix it?"), self._answer)
+        self.assertEqual((tasks[0]["verdict"], tasks[1]["verdict"]), ("right-sized", "over-provisioned"))
+
+    def test_yes_with_an_instruction_is_its_own_request(self):
+        for second in ("yes, add it", "yes, deploy it"):
+            sent, tasks = self._classify(self._ds("The parser looks correct.", second), self._answer)
+            self.assertEqual(tasks[1]["route"], "direct", second)
+            self.assertIn(second, [r["prompt"] for r in sent])
+
+    def test_heuristic_mode_never_gives_a_confident_verdict_from_yes_alone(self):
+        for reply, (route, *_ ) in self.CASES.items():
+            t = fit_report(self._ds(reply), 0.5)["tasks"][1]
+            if route == "uncertain":
+                self.assertLessEqual(t["confidence"], 0.3, reply)
+                self.assertIn(t["source"], ("inherited (uncertain)", "heuristic (action unknown)"), reply)
+                self.assertTrue(t["verdict"].endswith("(low confidence)") or t["verdict"].startswith("unassessed"))
+            if route == "accept":
+                self.assertEqual(t["source"], "heuristic (offered action)", reply)
+
+    def test_accept_without_an_answer_awaits_classification(self):
+        ds = self._ds("The tokenizer drops escaped quotes. Want me to fix it?")
+        res = llm_classify.run(ds, llm_classify.ClaudeCLIBackend("haiku", runner=lambda *a, **k: self.fail("call")),
+                               Path(tempfile.mkdtemp()) / "c.jsonl", limit=0)
+        self.assertEqual(res.not_sent_over_limit, 2)
+        t = fit_report(ds, 0.5, res.overrides)["tasks"][1]
+        self.assertEqual((t["class"], t["source"], t["verdict"]),
+                         ("unknown", "awaiting classification", "awaiting classification"))
+
+
+# ---------------- round 3: assistant context boundaries (fix 4) ----------------
+
+class ContextBoundaryTests(unittest.TestCase):
+    O = "claude-opus-5-5"
+
+    def _payload(self, lines, prompt="yes"):
+        if lines[-1]["type"] == "user":  # a task needs a call of its own
+            lines = lines + [_ids(_asst("2026-12-01T10:30:00Z", "zz", self.O), "zz", lines[-1]["uuid"])]
+        items, _ = llm_classify.select_items(load(Fixture(lines).root), "x")
+        return next(i.payload for i in items if i.payload["prompt"] == prompt)
+
+    def _head(self, reply="Found it. Want me to fix it?"):
+        return [_ids(_user("2026-12-01T10:00:00Z", "Review the parser"), "u1"),
+                _ids(_asst("2026-12-01T10:00:05Z", "a1", self.O, content=_say(reply)), "a1", "u1")]
+
+    def test_immediate_reply_is_used(self):
+        p = self._payload(self._head() + [_ids(_user("2026-12-01T10:01:00Z", "yes"), "u2", "a1")])
+        self.assertEqual(p, {"prompt": "yes", "previous_prompt": "Review the parser",
+                             "assistant_before": "Found it. Want me to fix it?", "omitted": []})
+
+    def test_intervening_human_turn_without_assistant_text_blocks_the_older_reply(self):
+        lines = self._head() + [
+            _ids(_user("2026-12-01T10:01:00Z", "what changed upstream"), "u2", "a1"),
+            _ids(_asst("2026-12-01T10:01:05Z", "a2", self.O, content=_launch("t1")), "a2", "u2"),  # tool-only
+            _ids(_user("2026-12-01T10:02:00Z", "yes"), "u3", "a2")]
+        self.assertEqual(self._payload(lines)["assistant_before"], "")
+
+    def test_compaction_blocks_the_older_reply(self):
+        lines = self._head() + [
+            {"type": "system", "subtype": "compact_boundary", "timestamp": "2026-12-01T10:00:30Z", "sessionId": "s1",
+             "cwd": "/work/repo", "uuid": "c1", "parentUuid": None, "logicalParentUuid": "a1",
+             "compactMetadata": {"trigger": "auto", "preTokens": 150_000}},
+            _ids(dict(_user("2026-12-01T10:00:31Z", "This session is being continued..."), isCompactSummary=True),
+                 "s1sum", "c1"),
+            _ids(_user("2026-12-01T10:01:00Z", "yes"), "u2", "s1sum")]
+        self.assertEqual(self._payload(lines)["assistant_before"], "")
+
+    def test_unrelated_embedded_session_and_missing_parent_give_nothing(self):
+        embedded = [_ids(_user("2026-12-01T09:00:00Z", "deploy staging", sid="s9"), "u9"),
+                    _ids(_asst("2026-12-01T09:00:05Z", "a9", self.O, sid="s9",
+                               content=_say("EMBED Want me to deploy?")), "a9", "u9")]
+        p = self._payload(embedded + self._head() + [_ids(_user("2026-12-01T10:01:00Z", "yes"), "u2", "a9")])
+        self.assertEqual(p["assistant_before"], "")
+        # a resumed file whose earlier records are not here
+        p = self._payload([_ids(_user("2026-12-01T10:01:00Z", "yes"), "u2", "gone"),
+                           _ids(_asst("2026-12-01T10:01:05Z", "b", self.O), "b", "u2")])
+        self.assertEqual(p["assistant_before"], "")
+
+    def test_tool_only_message_reaches_back_within_the_same_turn(self):
+        lines = self._head("Found it. Want me to fix it?") + [
+            _ids(_asst("2026-12-01T10:00:06Z", "a1b", self.O, content=_launch("t1")), "a1b", "a1"),
+            _ids(_tool_result("2026-12-01T10:00:07Z", "t1", "ok"), "tr", "a1b"),
+            _ids(_asst("2026-12-01T10:00:08Z", "a1c", self.O, content=_launch("t2")), "a1c", "tr"),
+            _ids(_user("2026-12-01T10:01:00Z", "yes"), "u2", "a1c")]
+        self.assertEqual(self._payload(lines)["assistant_before"], "Found it. Want me to fix it?")
+
+    def test_split_message_keeps_every_fragment(self):
+        lines = [_ids(_user("2026-12-01T10:00:00Z", "Review the parser"), "u1"),
+                 _ids(_asst("2026-12-01T10:00:05Z", "m1", self.O, content=_say("Part one.")), "a1", "u1"),
+                 _ids(_asst("2026-12-01T10:00:05Z", "m1", self.O, content=_say("Want me to fix it?")), "a1x", "a1"),
+                 _ids(_user("2026-12-01T10:01:00Z", "yes"), "u2", "a1x")]
+        self.assertEqual(self._payload(lines)["assistant_before"], "Part one. Want me to fix it?")
+
+    def test_reminders_are_stripped_before_truncation(self):
+        long_hidden = "<system-reminder>" + "SECRET3 " * 600 + "</system-reminder>Want me to fix it?"
+        attr = '<system-reminder origin="hook">SECRET1</system-reminder>Visible. <command-message>SECRET4</command-message>'
+        unclosed = "Shown. <system-reminder>SECRET2 " + "z" * 3000
+        for reply, want in ((long_hidden, "Want me to fix it?"), (attr, "Visible."), (unclosed, "Shown.")):
+            p = self._payload(self._head(reply) + [_ids(_user("2026-12-01T10:01:00Z", "yes"), "u2", "a1")])
+            self.assertEqual(p["assistant_before"], want)
+            self.assertNotIn("SECRET", json.dumps(p))
+
+    def test_forty_word_cutoff_and_long_prompt_head_tail(self):
+        for n, has in ((40, True), (41, False)):
+            prompt = " ".join(["word"] * n)
+            p = self._payload(self._head() + [_ids(_user("2026-12-01T10:01:00Z", prompt), "u2", "a1")], prompt)
+            self.assertEqual(bool(p["assistant_before"]), has, n)
+        long = "HEAD " + "body " * 2000 + "TAIL"
+        p = next(i.payload for i in llm_classify.select_items(load(Fixture(
+            self._head() + [_ids(_user("2026-12-01T10:01:00Z", long), "u2", "a1"),
+                            _ids(_asst("2026-12-01T10:01:05Z", "b", self.O), "b", "u2")]).root), "x")[0]
+                 if i.payload["prompt"].startswith("HEAD"))
+        self.assertLessEqual(len(p["prompt"]), llm_classify.PROMPT_CHARS)
+        self.assertTrue(p["prompt"].endswith("TAIL"))
+        self.assertIn("[...]", p["prompt"])
+        self.assertEqual(p["assistant_before"], "")
+
+    def test_older_version_cache_rows_cannot_answer_current_payloads(self):
+        ds = load(Fixture(self._head() + [_ids(_user("2026-12-01T10:01:00Z", "yes"), "u2", "a1"),
+                                          _ids(_asst("2026-12-01T10:01:05Z", "b", self.O), "b", "u2")]).root)
+        be = llm_classify.ClaudeCLIBackend("haiku", runner=lambda *a, **k: FakeProc("", 1, "no network"))
+        items, _ = llm_classify.select_items(ds, llm_classify.identity(be))
+        path = Path(tempfile.mkdtemp()) / "c.jsonl"
+        # the same keys, written by v3 and v4 runs (v4 rows had no scope), plus a null and non-object rows
+        rows = [json.dumps({"key": i.key, "task_id": i.task_id, "class": "chore", "scope": "small",
+                            "confidence": 1.0, "reason": "old", "v": v, "model": "haiku"})
+                for i in items for v in ("v3", "v4")]
+        path.write_text("\n".join(rows + ["null", "[1, 2]", "7"]) + "\n")
+        before = path.read_text()
+        res = llm_classify.run(ds, be, path)
+        self.assertEqual((res.cached, len(res.overrides), res.attempted), (0, 0, len(items)))
+        self.assertEqual(res.cache_rows_ignored, 2 * len(items))
+        self.assertEqual(path.read_text(), before)  # ignored, never rewritten or deleted
+        self.assertEqual(llm_classify.PROMPT_VERSION, "v5")
+
+
+# ---------------- round 3: filtered evidence and malformed input (fix 6) ----------------
+
+class FilteredEvidenceTests(unittest.TestCase):
+    def test_haiku_window_of_an_opus_task_shows_both_configs(self):
+        lines = [_user("2026-12-01T10:00:00Z", "Review the parser for correctness"),
+                 _asst("2026-12-01T10:00:05Z", "a", "claude-opus-5-5", cw1=50_000, out=500, effort="xhigh"),
+                 _asst("2026-12-01T10:01:00Z", "b", "claude-haiku-5-5", inp=3, cr=2_000, out=30, effort="low")]
+        full = load(Fixture(lines).root)
+        w = filter_dataset(full, datetime(2026, 12, 1, 10, 0, 30, tzinfo=timezone.utc), None, None, None)
+        (t,) = fit_report(w, 0.0)["tasks"]
+        self.assertEqual((t["model"], t["effort"]), ("claude-opus-5-5", "xhigh"))  # the whole task's config
+        self.assertEqual(t["config_mix"]["claude-opus-5-5 / xhigh"], 0.961)  # 50,501 of 52,534
+        self.assertEqual(t["selected_config_mix"], {"claude-haiku-5-5 / low": 1.0})  # what this window consumed
+        self.assertEqual((t["calls"], t["task_calls"]), (1, 2))
+
+    def test_agent_method_counts_follow_the_selected_calls(self):
+        o = "claude-opus-5-5"
+        main = [_ids(_user("2026-12-01T10:00:00Z", "Audit"), "uA", None, "pA"),
+                _ids(_asst("2026-12-01T10:00:05Z", "mA", o, out=5, content=_launch("t1") + _launch("t2")), "aA", "uA")]
+        a1 = [_asst("2026-12-01T10:00:10Z", "x1", o, out=3)]
+        a2 = [_asst("2026-12-01T11:00:10Z", "y1", o, out=4)]
+        full = load(Fixture(main, a1, sub_meta={"toolUseId": "t1"}, more_subs={"b": (a2, {"toolUseId": "t2"})}).root)
+        att = fit_report(full, 0.0)["evidence"]["attribution"]
+        self.assertEqual(att["agent_runs_by_method"], {"launch ancestry": 2})
+        w = filter_dataset(full, datetime(2026, 12, 1, 11, tzinfo=timezone.utc), None, None, None)
+        att = fit_report(w, 0.0)["evidence"]["attribution"]
+        self.assertEqual(att["agent_runs_by_method"], {"launch ancestry": 1})
+        self.assertEqual(att["agent_runs_by_method_whole_corpus"], {"launch ancestry": 2})
+
+    def test_scope_unknown_omitted_and_invalid_through_the_backend(self):
+        answers = iter([{"scope": "unknown"}, {}, {"scope": 3}])
+        ds = load(Fixture([
+            _user("2026-12-01T10:00:00Z", "Review the parser"), _asst("2026-12-01T10:00:05Z", "a", "claude-opus-5-5"),
+            _user("2026-12-01T10:01:00Z", "Rename the config key"), _asst("2026-12-01T10:01:05Z", "b", "claude-opus-5-5"),
+            _user("2026-12-01T10:02:00Z", "Fix the flaky test"), _asst("2026-12-01T10:02:05Z", "c", "claude-opus-5-5"),
+        ]).root)
+
+        def run(cmd, input, **kw):
+            rows = json.loads(input.split("\n\n", 1)[1])
+            out = [{"id": r["id"], "class": "analysis", "confidence": 0.9, "reason": "x", **next(answers)} for r in rows]
+            return FakeProc(json.dumps({"type": "result", "is_error": False, "result": "",
+                                        "structured_output": {"tasks": out}, "usage": {}, "modelUsage": {}}))
+        path = Path(tempfile.mkdtemp()) / "c.jsonl"
+        res = llm_classify.run(ds, llm_classify.ClaudeCLIBackend("haiku", runner=run), path)
+        tasks = fit_report(ds, 0.0, res.overrides)["tasks"]
+        self.assertEqual([(t["size"], t["size_source"]) for t in tasks],
+                         [("unknown", "request (unknown)"), ("unknown", "request (missing)"),
+                          ("unknown", "request (invalid)")])
+        # the cached rows keep the distinction on replay
+        res2 = llm_classify.run(ds, llm_classify.ClaudeCLIBackend("haiku", runner=lambda *a, **k: self.fail("call")),
+                                path)
+        self.assertEqual([t["size_source"] for t in fit_report(ds, 0.0, res2.overrides)["tasks"]],
+                         ["request (unknown)", "request (missing)", "request (invalid)"])
+
+    def test_cache_skips_null_and_non_object_rows_and_keeps_valid_neighbours(self):
+        path = Path(tempfile.mkdtemp()) / "c.jsonl"
+        good = {"key": "k1", "task_id": "t", "class": "chore", "v": llm_classify.PROMPT_VERSION, "scope_id": "all"}
+        path.write_text("null\n" + json.dumps(good) + "\n[1]\n\"text\"\n{bad json\n" + json.dumps({**good, "key": "k2"}) + "\n")
+        self.assertEqual(sorted(llm_classify.Cache(path).data), ["k1", "k2"])
+
+    def test_reconcile_skips_null_rows_in_transcripts_and_ccusage_export(self):
+        import contextlib
+        import io
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("reconcile", Path(__file__).parents[1] / "scripts" / "reconcile.py")
+        rec = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(rec)
+        lines = [_user("2026-12-01T10:00:00Z", "Review the parser"),
+                 _asst("2026-12-01T10:00:05Z", "a", "claude-opus-5-5", inp=5, cw5=50, cr=500, out=7),
+                 _asst("2026-12-01T10:00:09Z", "b", "claude-opus-5-5", inp=6, cr=600, out=8)]
+        fx = Fixture(lines)
+        f = fx.root / "-work-repo" / "s1.jsonl"
+        f.write_text("null\n[1, 2]\n" + f.read_text() + "42\n")
+        export = Path(tempfile.mkdtemp()) / "cc.json"
+        entries = [{"timestamp": "2026-12-01T10:00:05Z", "inputTokens": 5, "cacheCreationTokens": 50,
+                    "cacheReadTokens": 500, "outputTokens": 7}, None, "x",
+                   {"timestamp": "2026-12-01T10:00:09Z", "inputTokens": 6, "cacheCreationTokens": 0,
+                    "cacheReadTokens": 600, "outputTokens": 8}]
+        for shape in ({"entries": entries}, entries):
+            export.write_text(json.dumps(shape))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                code = rec.main(["s1", "--projects-dir", str(fx.root), "--ccusage", str(export)])
+            self.assertEqual(code, 0, buf.getvalue())
+            self.assertIn("2 non-object rows skipped", buf.getvalue())
+            self.assertIn("matched to a unique response via all its line timestamps and usage: 2 of 2", buf.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

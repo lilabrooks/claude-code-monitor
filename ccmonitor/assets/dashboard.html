@@ -1,0 +1,248 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'none'; img-src data:"><title>Token usage · Claude Code Monitor</title>
+<style>
+:root{font:15px/1.45 "Inter",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#1f3035;background:#f4f6f5;--teal:#08675e;--border:#d7e0dc;--muted:#4e6262;--input:#6684c0;--write:#098675;--read:#d3b762;--out:#465869}*{box-sizing:border-box}body{margin:0}button,select,input{font:inherit;color:inherit}button,select{cursor:pointer}button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid #ce843c;outline-offset:2px}button{background:white;border:1px solid var(--border);border-radius:6px;padding:.42rem .7rem}header{background:#17352f;color:white}header>div,main{max-width:1200px;margin:auto;padding:0 32px}header>div{min-height:58px;display:flex;align-items:center;justify-content:space-between;gap:15px}header strong{letter-spacing:-.04em;font-size:17px}header a{color:#edf6f0;text-decoration:none;margin-left:20px}header a:hover{text-decoration:underline}main{padding-bottom:60px}h1,h2,h3,p{margin:0}h1{font:600 clamp(30px,4vw,48px)/1.1 "DM Sans",-apple-system,sans-serif;letter-spacing:-.055em}h2{font-size:23px;letter-spacing:-.045em;line-height:1.2}h3{font-size:16px}p,.sub{color:var(--muted)}.intro{padding:34px 0 22px}.intro p{margin-top:7px}.filters,.cards,.cols,.titlebar,.seg,.pager,.key{display:flex;gap:12px;align-items:center;flex-wrap:wrap}.filters{padding:15px 0;border-block:1px solid var(--border);align-items:end;gap:14px}.filters label{display:grid;gap:4px;color:#415952;font-size:12px;font-weight:650}.filters select,.filters input{border:1px solid #b6c6bf;border-radius:5px;background:white;padding:.4rem .52rem;font-size:14px;min-height:34px}.cards{align-items:stretch;display:grid;grid-template-columns:repeat(4,1fr);margin:18px 0}.card,.panel{border:1px solid var(--border);background:white;border-radius:10px}.card{padding:16px 18px;display:grid;gap:4px}.card strong{font-size:clamp(24px,3vw,34px);letter-spacing:-.06em;font-variant-numeric:tabular-nums}.card small,.meta{color:var(--muted)}.card:first-child{background:#e2f0ea;border-color:#c2dacf}.panel{padding:22px;margin-bottom:16px;scroll-margin:12px}.titlebar{justify-content:space-between;margin-bottom:14px}.titlebar p{margin-top:5px;font-size:13px}.seg{gap:0}.seg button{font-size:12px;border-radius:0;padding:7px 9px}.seg button:first-child{border-radius:6px 0 0 6px}.seg button:last-child{border-radius:0 6px 6px 0}.seg button[aria-pressed=true]{color:white;background:#20594e;border-color:#20594e}.key{font-size:12px;color:var(--muted);gap:15px;margin-bottom:12px}.key span:before{content:"";display:inline-block;width:9px;height:9px;background:var(--k);border-radius:2px;margin-right:5px}.month{display:grid;grid-template-columns:62px 1fr 75px;align-items:center;gap:12px;border:0;border-radius:3px;width:100%;padding:5px 0;text-align:left;font-size:13px}.month:hover,.type:hover,.inspect:hover{background:#edf4ef}.month b{text-align:right;font-variant-numeric:tabular-nums}.track{height:16px;background:#f4f6f4;border-radius:3px;display:flex;overflow:hidden}.track i{display:block;height:100%}.tablewrap{overflow-x:auto}table{border-collapse:collapse;width:100%;font-size:13px;font-variant-numeric:tabular-nums}td,th{padding:9px 7px;border-bottom:1px solid #e6ebe8;text-align:right;white-space:nowrap}th{font-size:11px;letter-spacing:.02em;color:#4d605b}td:first-child,th:first-child{text-align:left}tr:last-child td{border-bottom:0}.type,.inspect{border:0;color:var(--teal);font-weight:650;padding:4px 6px}.trendcell{height:24px;display:flex;justify-content:flex-end;align-items:end;gap:2px}.trendcell i{background:var(--write);min-width:5px;width:10px}.candidate{font-size:12px;color:#70410c;background:#fff0d7;border-radius:4px;padding:3px 6px}.pager{justify-content:flex-end;font-size:13px;border-top:1px solid var(--border);padding-top:12px}button:disabled{opacity:.45;cursor:default}.empty{padding:16px;color:var(--muted)}dialog{width:min(550px,94vw);border:1px solid var(--border);border-radius:12px;padding:24px;max-height:90vh;box-shadow:0 12px 60px #09271d38}dialog::backdrop{background:#10241ec0}dialog h3{margin-top:18px}dialog ul{padding-left:20px}dialog dt{color:var(--muted)}dialog dl{display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:16px}dialog dd{margin:0;text-align:right;font-variant-numeric:tabular-nums}.taskid{width:100%;font:12px ui-monospace,monospace;border:1px solid var(--border);border-radius:4px;padding:7px}.sub{font-size:13px}.foot{margin-top:14px}.mono{font-variant-numeric:tabular-nums}
+@media(max-width:720px){main,header>div{padding-left:14px;padding-right:14px}.panel{padding:15px}.cards{grid-template-columns:repeat(2,1fr);gap:7px}.card{padding:11px}.filters{gap:8px}.filters label{max-width:47%}header>div{flex-wrap:wrap;padding-block:12px;gap:6px}header a{margin:0 12px 0 0;font-size:13px}.intro{padding:24px 0 15px}.month{grid-template-columns:52px 1fr 65px}.titlebar{gap:8px}.trendcell i{width:6px}}
+.type-guide{margin:0 0 14px;border:1px solid var(--border);border-radius:6px;background:#f7faf8}.type-guide summary{cursor:pointer;padding:10px 12px;color:var(--teal);font-weight:650;font-size:14px}.type-guide summary:focus-visible{outline:3px solid #ce843c;outline-offset:2px}.type-guide dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr));gap:14px 22px;margin:0;padding:6px 14px 16px}.type-guide dt{font-weight:650}.type-guide dd{margin:3px 0;font-size:13px}.type-guide .guide-example{color:var(--muted);font-style:italic}
+#review th:nth-child(2){text-align:left}.request-cell,.flag-cell{white-space:normal;vertical-align:top;text-align:left;width:39%}.request-cell .inspect{white-space:normal;text-align:left;font-size:14px;padding:2px 0;overflow-wrap:anywhere}.request-cell small,.request-context{display:block;margin-top:4px;color:var(--muted);font-size:12px}.request-context{font-style:italic}.flag-cell ul{margin:0;padding:1px 0;list-style:none}.flag-cell li+li{margin-top:4px}.amount{vertical-align:top}.mobile-label{display:none}.detail-request{font-weight:600;color:var(--teal);margin:8px 0}#detail .request-context{margin-bottom:8px}
+@media(max-width:700px){#review table,#review tbody{display:block}#review thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}#review tbody tr{display:grid;grid-template-columns:1fr 1fr;padding:10px 0;border-bottom:1px solid var(--border)}#review td{border:0;padding:4px 0}#review .request-cell,#review .flag-cell{grid-column:1/-1;width:auto}#review .amount{text-align:left}#review .amount::before{content:attr(data-label);margin-right:6px;color:var(--muted);font-size:11px}#review .mobile-label{display:block;font-size:11px;font-weight:650;color:var(--muted)}}
+#review .actual-cell,#review .trial-cell{white-space:normal;vertical-align:top;text-align:left;width:12%}#review th:nth-child(3),#review th:nth-child(4){text-align:left}#review .request-cell{width:32%}#review .flag-cell{width:25%}.config{display:grid;gap:1px;font-size:13px;line-height:1.35}.config+.config{margin-top:7px}.config small{font-size:11px;color:var(--muted)}.trial-cell b,.compare-detail>div:nth-child(2) b{color:var(--teal)}.compare-detail{display:grid;grid-template-columns:1fr 1fr;gap:12px}.compare-detail h3{margin-bottom:5px}
+@media(max-width:700px){#review .request-cell,#review .flag-cell,#review .actual-cell,#review .trial-cell{width:auto}#review .actual-cell,#review .trial-cell{padding:6px 8px;margin:4px 0;background:#f3f6f4}#review .trial-cell{background:#e7f2ec}#review .config{margin-top:3px}}
+ .queue-controls{display:flex;gap:12px;align-items:center;flex-wrap:wrap}.queue-controls label{font-size:13px}.queue-controls select{font:inherit;background:#fff;border:1px solid var(--border);border-radius:5px;padding:7px}.pricing-note{margin-bottom:12px;color:var(--muted);font-size:13px}.pricing-note summary{cursor:pointer;color:var(--teal)}.pricing-note p{margin:7px 0;max-width:88ch}.cost-est{display:block;font-size:12px;font-variant-numeric:tabular-nums;margin-top:4px}.save-cell{color:#175a4f;font-weight:650;vertical-align:top;white-space:normal;font-variant-numeric:tabular-nums}#review .request-cell{width:27%}#review .flag-cell{width:22%}#review .save-cell{width:9%}#review th:nth-child(4){text-align:right}#review th:nth-child(5){text-align:left}
+@media(max-width:700px){#review .save-cell{grid-column:1/-1;text-align:left;width:auto}#review .request-cell,#review .flag-cell{width:auto}.save-cell .mobile-label{display:inline;margin-right:6px}.queue-controls select{max-width:100%}}
+.summary-note{font-size:13px;margin:4px 0 8px;color:var(--muted)}.summary-note+.summary-note{margin-bottom:18px}.type-switch{margin:0 0 12px}.cards .card{min-width:0}.cards strong{font-size:clamp(19px,2.1vw,29px);overflow-wrap:anywhere}.card:nth-child(2){background:#ebf5ee}
+@media(max-width:550px){.cards strong{font-size:19px}.card small{font-size:12px}}
+.time-table{table-layout:fixed;width:100%}.time-table td,.time-table th{white-space:normal;vertical-align:middle}.time-table thead th:first-child{width:24%}.time-table td small{display:block;font-size:11px;color:var(--muted);font-weight:400}.time-table .month-summary td{font-weight:650}.time-table .month{display:inline-block;width:auto;color:var(--teal);font-weight:700;margin-right:7px;padding:4px}.month-toggle,.month-types button{border:0;font:inherit;color:var(--teal);background:transparent;padding:4px}.month-toggle{font-size:12px;white-space:nowrap}.month-types[hidden]{display:none}.month-types th{padding-left:20px}.month-types tr{background:#f6f9f7}.time-table .track,.cash-track{margin-top:4px;background:#eef3f0;height:6px;display:flex;overflow:hidden;border-radius:2px}.cash-track i{display:block}.time-table .month-summary th{font-size:14px}.time-table th{text-align:right}.time-table th:first-child{text-align:left}.month-types button:hover,.month-toggle:hover{text-decoration:underline}
+@media(max-width:650px){.time-table th,.time-table td{padding:6px 3px;font-size:12px}.time-table thead th{font-size:11px}.time-table .month-toggle{display:block;font-size:11px}.month-types th{padding-left:3px}.time-table td{overflow-wrap:anywhere}}
+.queue-selection{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;border:1px solid var(--border);background:#f4f8f5;border-radius:6px;padding:10px 12px;margin-bottom:12px}.queue-selection p{font-size:13px}.queue-selection #queueOrigin{font-weight:650;color:#20594e;margin-bottom:3px}.queue-selection button{font-size:13px}#queueHeading:focus-visible{outline:2px solid var(--teal);outline-offset:3px}
+.actual-usage{margin-top:4px;color:var(--muted);font-size:12px;line-height:1.4;font-variant-numeric:tabular-nums}.actual-usage span{display:block}.actual-usage span:first-child{color:#293f38;font-weight:600}
+.filters select,.queue-controls select{appearance:none;min-height:36px;padding-right:1.9em;background-image:linear-gradient(45deg,transparent 50%,currentColor 50%),linear-gradient(135deg,currentColor 50%,transparent 50%);background-position:calc(100% - 12px) center,calc(100% - 8px) center;background-size:4px 4px;background-repeat:no-repeat}
+@media(max-width:720px){.filters select,.queue-controls select{min-height:44px}}
+@media(forced-colors:active){.filters select,.queue-controls select{appearance:auto;background-image:none}}
+</style></head><body><header><div><strong>Claude Code Monitor</strong><nav aria-label="Dashboard sections"><a href="#overview">Overview</a><a href="#types">Task types</a><a href="#review">Review queue</a></nav></div></header>
+<main><section class="intro" id="overview"><h1>Token usage</h1><p>Local usage report · UTC call dates</p></section>
+<form class="filters" id="filters"><label>From<input type="date" id="start"></label><label>Through<input type="date" id="end"></label><label>Task type<select id="cls"><option value="">All task types</option></select></label><label>Label source<select id="src"><option value="">All sources</option></select></label><button type="button" id="reset">Reset filters</button></form>
+<p id="status" role="status" class="sub"></p><div class="cards" id="cards"></div><p class="summary-note" id="cacheSummary"></p><p class="summary-note">USD estimates use the selected price table. The trial applies to flagged main-thread calls. It holds token and cache usage fixed, so estimated token savings are zero. Ranges reflect uncertain task scope.</p>
+<section class="panel" aria-labelledby="activity"><div class="titlebar"><div><h2 id="activity">Spend and usage over time</h2><p>Expand a month and select a task type to open its flagged tasks in the review queue. Select the month name to filter the dashboard.</p></div><div class="seg" aria-label="Chart metric"><button id="excluded" aria-pressed="true">Exclude cache reads</button><button id="all" aria-pressed="false">All tokens</button></div></div><div class="key" id="key"></div><div id="chart" class="tablewrap"></div></section>
+<section class="panel" id="types"><div class="titlebar"><div><h2>Task types</h2><p>Select a type to filter the dashboard. Cost share is its portion of selected spend. Savings % uses that type’s estimated cost as its baseline.</p></div></div><details class="type-guide"><summary>Task type definitions and examples</summary><dl><div><dt>Exploration</dt><dd>Find or explain something in the existing code or files.</dd><dd class="guide-example">“Where does the monitor count cache reads?”</dd></div><div><dt>Research</dt><dd>Gather information from outside sources, such as documentation.</dd><dd class="guide-example">“What do the ccusage docs say about offline mode?”</dd></div><div><dt>Analysis</dt><dd>Review evidence, compare options, or judge whether something is correct.</dd><dd class="guide-example">“Do the session totals support keeping our native counter?”</dd></div><div><dt>Architecture</dt><dd>Design how a system should work or plan how its parts fit together.</dd><dd class="guide-example">“How should we store task ownership when agents launch other agents?”</dd></div><div><dt>Implementation</dt><dd>Make a requested change to code, documentation, or configuration.</dd><dd class="guide-example">“Add a date filter to the dashboard.”</dd></div><div><dt>Debugging</dt><dd>Trace a failure to its cause or fix the behavior that broke.</dd><dd class="guide-example">“Why does selecting a date range make the chart go blank?”</dd></div><div><dt>Chore</dt><dd>Carry out routine work such as formatting, merging, or running a known command.</dd><dd class="guide-example">“Run the existing test suite.”</dd></div><div><dt>Conversation</dt><dd>Exchange a greeting, thanks, or acknowledgement that asks for no further work.</dd><dd class="guide-example">“Thanks, that answers my question.”</dd></div></dl></details><div class="seg type-switch" aria-label="Task type table view"><button id="costView" aria-pressed="true">Cost &amp; token totals</button><button id="tokenView" aria-pressed="false">Token detail &amp; trend</button></div><div class="tablewrap"><table><thead><tr id="typeColumns"></tr></thead><tbody id="typesBody"></tbody></table></div></section>
+<section class="panel" id="review"><div class="titlebar"><div><h2 id="queueHeading" tabindex="-1" aria-describedby="queueSelection">Review queue</h2><p>Tasks flagged as over-provisioned at the report’s confidence threshold. Costs and token counts cover the selected call dates. The policy trial assumes the same token usage.</p></div><div class="queue-controls"><label>Sort by <select id="queueSort"><option value="tokens">Tokens excl. reads · highest first</option><option value="saveDesc">Estimated savings · highest first</option><option value="saveAsc">Estimated savings · lowest first</option></select></label><span class="candidate" id="num"></span></div></div><div class="queue-selection"><div><p id="queueOrigin"></p><p id="queueSelection"></p></div><button id="clearQueueFilters" type="button" hidden>Clear all filters</button></div><details class="pricing-note"><summary>How the cost comparison works</summary><p>Both estimates use the selected USD price table. Each recorded call keeps its input, output, cache reads, 5-minute writes and 1-hour writes. The trial changes the main-thread model and keeps subagent calls at their recorded model. With fixed usage, changing effort alone saves $0.00.</p><p>Trial models follow the local task policy. Missing prices appear as unavailable. Where scope changes the trial, each scenario has a price and sorting uses the lowest estimated savings. These figures do not represent a Bedrock invoice or company-negotiated rates.</p></details><div class="tablewrap"><table><thead><tr><th>Request</th><th>Actual model &amp; effort</th><th>Policy trial</th><th>Est. savings</th><th>Why flagged</th><th>Cache writes</th><th>Excl. reads</th></tr></thead><tbody id="rows"></tbody></table></div><div class="pager"><span id="page"></span><button id="prev">Previous</button><button id="next">Next</button></div><p class="sub foot">Each actual entry is a model and effort pair used on the full task’s main thread. When a task used several pairs, the percentages show their shares of main-thread tokens. The largest share determines the flag. The trial lowers settings above the policy ceiling and uses the ceiling as a starting point when effort was unrecorded. Suggested families are Haiku, Sonnet and Opus. Savings and quality at the trial setting are unmeasured.</p></section>
+<p class="sub">Local snapshot. Dates select calls, so one task can contribute to multiple months. Input, cache writes, cache reads and output are token counts. Task costs in the review queue are local list-price estimates.</p></main>
+<dialog id="detail"><div class="titlebar"><h2 id="detailTitle"></h2><button id="close" aria-label="Close task details">Close</button></div><div id="detailBody"></div></dialog>
+<script id="snapshot" type="application/json">__TASKS_JSON__</script><script>
+'use strict';
+const tasks=JSON.parse(document.querySelector('#snapshot').textContent);
+const el=id=>document.getElementById(id), escapeText=v=>String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const zero=()=>[0,0,0,0,0,0], add=(a,b)=>b.forEach((v,i)=>a[i]+=v);
+const writes=v=>v[2]+v[3], excl=v=>v[1]+writes(v)+v[5], total=v=>excl(v)+v[4];
+const exact=n=>n.toLocaleString('en-US'), compact=n=>Intl.NumberFormat('en-US',{notation:'compact',maximumFractionDigits:2}).format(n);
+const title=s=>s.charAt(0).toUpperCase()+s.slice(1), model=t=>t.m.replace('claude-','');
+const days=tasks.flatMap(t=>Object.keys(t.days)).sort(), first=days[0]||'', last=days.at(-1)||'';
+let showReads=false,currentPage=0,queue=[],byNumber=new Map(),selectedStart,selectedEnd;
+const pageSize=10;
+for(const type of [...new Set(tasks.map(t=>t.c))].sort())el('cls').add(new Option(title(type),type));
+for(const source of [...new Set(tasks.map(t=>t.src))].sort())el('src').add(new Option(source,source));
+for(const id of ['start','end']) {el(id).min=first;el(id).max=last}
+let drillMonth='';
+function clearFilterFields(){drillMonth='';openMonths.clear();el('start').value=first;el('end').value=last;el('cls').value='';el('src').value=''}
+function reset(){clearFilterFields();showReads=false;redraw()}
+function redraw(){currentPage=0;render()}
+function td(n){return '<td title="'+exact(n)+'">'+compact(n)+'</td>'}
+function monthName(m){return new Intl.DateTimeFormat('en',{month:'short',year:'2-digit',timeZone:'UTC'}).format(new Date(m+'-01T00:00Z'))}
+function spanMonths(a,b){const result=[];for(let d=new Date(a.slice(0,7)+'-01T00:00Z');d.toISOString().slice(0,7)<=b.slice(0,7);d.setUTCMonth(d.getUTCMonth()+1))result.push(d.toISOString().slice(0,7));return result}
+const openMonths=new Set();
+let tokenDetail=false;
+function percent(n,d){return d && Number.isFinite(n/d)?(100*n/d).toFixed(2)+'%':'—'}
+function amountRange(lo,hi,format){const a=format(lo),b=format(hi);return a===b?a:a+'–'+b}
+function spendRollup(target,prices){
+ const actual=prices[0],alternatives=prices.length>1?prices.slice(1):[actual];
+ target[0]+=actual;target[1]+=actual-Math.max(...alternatives);target[2]+=actual-Math.min(...alternatives);
+}
+function monthlyTable(months,monthly,timeline,metric,series){
+ if(!months.length)return '<p class="empty">No months in this selection.</p>';
+ const spendPeak=Math.max(1,...months.map(m=>timeline.get(m).money[0]).filter(Number.isFinite));
+ const tokenPeak=Math.max(1,...months.map(m=>metric(monthly.get(m))));
+ const tokenLabel=showReads?'Tokens incl. cache reads':'Tokens excl. cache reads';
+ const meter=(n,color)=>'<div class="cash-track" aria-hidden="true"><i style="width:'+(Number.isFinite(n)?100*n/spendPeak:0)+'%;background:'+color+'"></i></div>';
+ function cells(v,money,monthCost,sub){
+  const [cost,lo,hi]=money;
+  const hint=series.map(([label,fn])=>label+' '+exact(fn(v))).join(', ');
+  const tokenBar=series.map(([,fn,color])=>'<i style="width:'+100*fn(v)/tokenPeak+'%;background:var(--'+color+')"></i>').join('');
+  const pct=x=>percent(x,cost);
+  return '<td class="monthly-cost">'+usd(cost)+(sub?' <small>'+percent(cost,monthCost)+' of month</small>':'')+meter(cost,'#2c655c')+'</td>'+
+   '<td class="monthly-save">'+amountRange(lo,hi,usd)+' <small>'+amountRange(lo,hi,pct)+'</small>'+meter(lo,'#76ae97')+'</td>'+
+   '<td class="monthly-tokens" title="'+escapeText(hint)+'"><span title="'+exact(metric(v))+'">'+compact(metric(v))+'</span><span class="track" aria-hidden="true">'+tokenBar+'</span></td>';
+ }
+ let html='<table class="time-table"><thead><tr><th scope="col">Month / task type</th><th scope="col">Estimated cost</th><th scope="col">Potential savings</th><th scope="col">'+tokenLabel+'</th></tr></thead>';
+ for(const m of months){
+  const {money,types}=timeline.get(m),expanded=openMonths.has(m);
+  const name=monthName(m),id='month-types-'+m;
+  html+='<tbody><tr class="month-summary"><th scope="row"><button class="month" data-month="'+m+'" aria-label="Filter to '+name+'">'+name+'</button>';
+  if(types.size)html+='<button class="month-toggle" data-expand="'+m+'" aria-expanded="'+expanded+'" aria-controls="'+id+'" aria-label="Show or hide task types for '+name+'"><span aria-hidden="true">'+(expanded?'▾':'▸')+'</span> Task types</button>';
+  html+='</th>'+cells(monthly.get(m),money,money[0],false)+'</tr></tbody><tbody class="month-types" id="'+id+'"'+(expanded?'':' hidden')+'>';
+  for(const [k,g] of [...types].sort((a,b)=>b[1].money[0]-a[1].money[0]||a[0].localeCompare(b[0]))){
+   html+='<tr><th scope="row"><button data-month="'+m+'" data-month-type="'+escapeText(k)+'" aria-label="Open review queue for '+escapeText(k)+' in '+name+'">'+escapeText(title(k))+'</button></th>'+cells(g.tokens,g.money,money[0],true)+'</tr>';
+  }
+  html+='</tbody>';
+ }
+ return html+'</table>';
+}
+function render(){
+ selectedStart=el('start').value||first;selectedEnd=el('end').value||last;
+ const start=selectedStart,end=selectedEnd,bad=start>end;
+ el('status').textContent=bad?'Choose an end date on or after the start date.':'';
+ const months=bad||!first?[]:spanMonths(start<first?first:start,end>last?last:end);
+ const portfolio=[0,0,0],summary=zero(),monthly=new Map(months.map(m=>[m,zero()])),classes=new Map();
+ const timeline=new Map(months.map(m=>[m,{money:[0,0,0],types:new Map()}]));
+ byNumber=new Map();queue=[];
+ for(const task of tasks){
+  if((el('cls').value && task.c!==el('cls').value)||(el('src').value && task.src!==el('src').value))continue;
+  const sum=zero(),monthlyPrices=new Map();
+  for(const [day,val] of Object.entries(task.days)){
+   if(day<start||day>end)continue;
+   add(sum,val);const m=day.slice(0,7);add(monthly.get(m),val);
+   const amounts=task.pricesByDay[day].map(v=>v===null?NaN:v),typeMap=timeline.get(m).types;
+   if(!typeMap.has(task.c))typeMap.set(task.c,{tokens:zero(),money:[0,0,0]});
+   add(typeMap.get(task.c).tokens,val);
+   if(!monthlyPrices.has(m))monthlyPrices.set(m,Array(amounts.length).fill(0));
+   add(monthlyPrices.get(m),amounts);
+   if(!classes.has(task.c))classes.set(task.c,{sum:zero(),money:[0,0,0],count:0,months:new Map()});
+   const g=classes.get(task.c);if(!g.months.has(m))g.months.set(m,zero());
+   add(g.months.get(m),val);
+  }
+  if(!sum[0])continue;
+  const g=classes.get(task.c);if(!task.unattributed)g.count++;add(g.sum,sum);add(summary,sum);
+  const prices=Array(task.flag?1+task.trials.length:1).fill(0);
+  for(const [m,amounts] of monthlyPrices){
+   add(prices,amounts);
+   const group=timeline.get(m);
+   spendRollup(group.money,amounts);spendRollup(group.types.get(task.c).money,amounts);
+  }
+  spendRollup(portfolio,prices);spendRollup(g.money,prices);
+  const item={task,sum,prices};byNumber.set(task.n,item);if(task.flag)queue.push(item);
+ }
+ sortQueue();
+ const context=summary[1]+writes(summary)+summary[4],rate=context?(100*summary[4]/context).toFixed(1)+'%':'—';
+ const [base,lo,hi]=portfolio;
+ const pct=(value)=>percent(value,base);
+ const cards=[
+  ['Estimated cost',usd(base),'Policy trial: '+amountRange(base-hi,base-lo,usd)],
+  ['Potential savings',amountRange(lo,hi,usd),Number.isNaN(base)?'Incomplete price coverage':base?amountRange(lo,hi,pct)+' of estimated cost':'No selected spend'],
+  ['Total token spend',compact(total(summary)),exact(total(summary))+' incl. cache reads'],
+  ['Tokens excl. cache reads',compact(excl(summary)),exact(excl(summary))+' tokens']
+ ];
+ el('cards').innerHTML=cards.map(([label,value,note])=>'<div class="card"><span>'+label+'</span><strong>'+value+'</strong><small>'+note+'</small></div>').join('');
+ el('cacheSummary').textContent=exact([...classes.values()].reduce((n,g)=>n+g.count,0))+' tasks · '+exact(summary[0])+' model calls · '+compact(writes(summary))+' cache writes ('+compact(summary[2])+' at 5 min, '+compact(summary[3])+' at 1 hr) · '+compact(summary[4])+' cache reads ('+rate+' of input context)';
+ el('excluded').setAttribute('aria-pressed',String(!showReads));el('all').setAttribute('aria-pressed',String(showReads));
+ const series=[['Input',v=>v[1],'input'],['Cache writes',writes,'write'],...(showReads?[['Cache reads',v=>v[4],'read']]:[]),['Output',v=>v[5],'out']];
+ el('key').innerHTML=series.map(([k,,color])=>'<span style="--k:var(--'+color+')">'+k+'</span>').join('');
+ const metric=showReads?total:excl;
+ el('chart').innerHTML=monthlyTable(months,monthly,timeline,metric,series);
+ const entries=[...classes].sort((a,b)=>excl(b[1].sum)-excl(a[1].sum)), peak=Math.max(1,...entries.flatMap(([,g])=>[...g.months.values()].map(metric)));
+ el('typeColumns').innerHTML=(tokenDetail?['Type','Tasks','Monthly trend','Input','Cache writes','Cache reads','Output','Excl. reads']:['Type','Tasks','Est. cost','Cost share','Potential savings','Savings %','Total tokens','Excl. reads']).map(c=>'<th scope="col">'+c+'</th>').join('');
+ el('costView').setAttribute('aria-pressed',String(!tokenDetail));el('tokenView').setAttribute('aria-pressed',String(tokenDetail));
+ el('typesBody').innerHTML=entries.map(([k,g])=>{const v=g.sum;const spark=months.map(m=>{const n=metric(g.months.get(m)||zero());return '<i title="'+monthName(m)+' · '+exact(n)+'" style="height:'+(n?Math.max(2,22*n/peak):0)+'px"></i>'}).join('');
+ return '<tr><td><button class="type" data-type="'+escapeText(k)+'">'+escapeText(title(k))+'</button></td><td>'+g.count+'</td>'+(tokenDetail?'<td><span class="trendcell">'+spark+'</span></td>'+td(v[1])+td(writes(v))+td(v[4])+td(v[5]):'<td>'+usd(g.money[0])+'</td><td>'+percent(g.money[0],base)+'</td><td>'+amountRange(g.money[1],g.money[2],usd)+'</td><td>'+amountRange(g.money[1],g.money[2],x=>percent(x,g.money[0]))+'</td>'+td(total(v)))+td(excl(v))+'</tr>'}).join('')||'<tr><td colspan="8" class="empty">No matching tasks. Change the filters.</td></tr>';
+ drawQueue();
+}
+function flagReason(reason){
+ const modelLimit=/^(claude-\S+) is above the (\w+) tier a (.+) task needs$/.exec(reason);
+ if(modelLimit)return modelLimit[1].replace('claude-','')+' exceeds the '+modelLimit[2]+'-tier ceiling for '+modelLimit[3]+'.';
+ const effortLimit=/^effort (\w+) is above (\w+) for a (.+) task$/.exec(reason);
+ if(effortLimit)return 'Effort was '+effortLimit[1]+'. The ceiling for '+effortLimit[3]+' is '+effortLimit[2]+'.';
+ if(reason.startsWith('scope unknown;'))return 'Scope is unknown. All three sizes give the same flag.';
+ return reason;
+}
+function requestContext(t){
+ if(t.offer)return '<span class="request-context">Preceding offer: “'+escapeText(t.offer)+'”</span>';
+ if(t.unclear)return '<span class="request-context">The reply alone doesn’t identify the action.</span>';
+ return '';
+}
+function actualConfig(t){
+ return t.observed.map(([model,effort,share])=>'<div class="config"><b>'+escapeText(model)+'</b><span>'+(effort==='unset'?'Effort unrecorded':escapeText(effort)+' effort')+'</span>'+(t.observed.length>1?'<small>'+Number((share*100).toFixed(1))+'% of main-thread tokens</small>':'')+'</div>').join('');
+}
+function trialConfig(t,prices){
+ return t.trials.map(([size,model,effort],i)=>'<div class="config">'+(size?'<small>If '+escapeText(size)+'</small>':'')+'<b>'+escapeText(model)+'</b><span>'+escapeText(effort)+' effort</span><strong class="cost-est trial-est">'+usd(prices[i+1])+' est.</strong></div>').join('');
+}
+function lowSavings(item){return item.prices[0]-Math.max(...item.prices.slice(1))}
+function compareSavings(a,b,order){
+ const x=lowSavings(a),y=lowSavings(b);
+ if(!Number.isFinite(x)||!Number.isFinite(y))return Number.isFinite(y)-Number.isFinite(x);
+ return order==='saveDesc'?y-x:x-y;
+}
+function sortQueue(){
+ const order=el('queueSort').value;
+ queue.sort((a,b)=>(order==='tokens'?0:compareSavings(a,b,order))||excl(b.sum)-excl(a.sum)||a.task.n-b.task.n);
+}
+function usd(n){
+ if(!Number.isFinite(n)) return 'Unavailable';
+ if(n!==0 && Math.abs(n)<1e7)return n>0?'&lt;$0.01':'−&lt;$0.01';
+ return new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(n/1e9);
+}
+function savingsText(prices){
+ const lo=prices[0]-Math.max(...prices.slice(1)),hi=prices[0]-Math.min(...prices.slice(1));
+ return lo===hi?usd(lo):usd(lo)+' to '+usd(hi);
+}
+function updateQueueContext(){
+ const cls=el('cls').value,src=el('src').value;
+ const filtered=selectedStart!==first||selectedEnd!==last||Boolean(cls||src);
+ const origin=el('queueOrigin');
+ origin.textContent=drillMonth?'From Spend and usage over time › '+new Intl.DateTimeFormat('en',{month:'long',year:'numeric',timeZone:'UTC'}).format(new Date(drillMonth+'-01T00:00Z'))+' › '+title(cls):'';
+ origin.hidden=!drillMonth;
+ el('queueSelection').textContent=filtered?[selectedStart+' to '+selectedEnd+' UTC',cls?title(cls):'All task types',src?src+' labels':'All label sources'].join(' · '):'All dates · All task types · All label sources';
+ el('clearQueueFilters').hidden=!filtered;
+}
+function focusQueue(){
+ if(location.hash!=='#review')location.hash='review';
+ el('queueHeading').focus({preventScroll:true});
+ el('review').scrollIntoView({block:'start'});
+}
+function drawQueue(){
+ updateQueueContext();
+ const from=currentPage*pageSize,end=Math.min(from+pageSize,queue.length);
+ el('num').textContent=exact(queue.length)+' candidates';
+ el('rows').innerHTML=queue.slice(from,end).map(({task:t,sum:v,prices})=>{
+  const context=requestContext(t);
+  const reason=t.why.map(q=>'<li>'+escapeText(flagReason(q))+'</li>').join('');
+  return '<tr><td class="request-cell"><button class="inspect" data-task="'+t.n+'">'+escapeText(t.request)+'</button>'+context+'<small>'+escapeText(title(t.c))+' · '+t.src+' label · '+escapeText(t.date)+'</small></td><td class="actual-cell"><span class="mobile-label">Actually used</span>'+actualConfig(t)+'<strong class="cost-est actual-est">'+usd(prices[0])+' est.</strong><div class="actual-usage"><span>'+exact(total(v))+' total tokens</span><span>Includes '+exact(v[4])+' cache reads</span></div></td><td class="trial-cell"><span class="mobile-label">Policy trial</span>'+trialConfig(t,prices)+'</td><td class="save-cell"><span class="mobile-label">Estimated savings</span>'+savingsText(prices)+'</td><td class="flag-cell"><span class="mobile-label">Why flagged</span><ul>'+reason+'</ul></td><td class="amount" data-label="Cache writes" title="'+exact(writes(v))+'">'+compact(writes(v))+'</td><td class="amount" data-label="Excl. reads" title="'+exact(excl(v))+'">'+compact(excl(v))+'</td></tr>'
+ }).join('')||'<tr><td colspan="7" class="empty">No review candidates in this selection.</td></tr>';
+ el('page').textContent=queue.length?(from+1)+'–'+end+' of '+exact(queue.length):'0 results';el('prev').disabled=!currentPage;el('next').disabled=end>=queue.length;
+}
+function inspect(n){
+ const {task:t,sum:v,prices}=byNumber.get(n);
+ const row=(k,val)=>'<dt>'+escapeText(k)+'</dt><dd>'+escapeText(val)+'</dd>';
+ el('detailTitle').textContent='Task '+n;
+ el('detailBody').innerHTML='<p class="detail-request">“'+escapeText(t.request)+'”</p>'+requestContext(t)+'<p>'+escapeText(title(t.c))+' · '+escapeText(t.s)+' scope · '+t.src+' label</p><h3>Why it was flagged</h3><ul>'+t.why.map(s=>'<li>'+escapeText(s)+'</li>').join('')+'</ul><div class="compare-detail"><div><h3>Actually used</h3>'+actualConfig(t)+'<strong class="cost-est">'+usd(prices[0])+' est.</strong></div><div><h3>Policy trial</h3>'+trialConfig(t,prices)+'</div></div><dl><dt>Estimated savings</dt><dd>'+savingsText(prices)+'</dd>'+row('Class confidence',t.conf.toFixed(2))+'</dl><p class="sub">'+(t.src==='Inherited'?'The rule carried the previous task’s label forward. Check which action the user accepted.':'Label source: '+escapeText(t.labelSource)+'.')+'</p><h3>Selected call dates</h3><p class="sub">'+selectedStart+' through '+selectedEnd+' UTC</p><dl>'+[['Calls',v[0]],['Input',v[1]],['Cache writes · 5 min',v[2]],['Cache writes · 1 hr',v[3]],['Cache reads',v[4]],['Output',v[5]],['Tokens excl. reads',excl(v)],['All tokens',total(v)]].map(([k,val])=>row(k,exact(val))).join('')+'</dl><label class="sub">Task ID in the local report<input class="taskid" readonly value="'+escapeText(t.id)+'"></label>';
+ el('detail').showModal();
+}
+el('costView').onclick=()=>{tokenDetail=false;render()};el('tokenView').onclick=()=>{tokenDetail=true;render()};
+el('queueSort').onchange=()=>{currentPage=0;sortQueue();drawQueue()};
+el('filters').onsubmit=e=>e.preventDefault();
+for(const id of ['start','end','cls','src'])el(id).onchange=()=>{drillMonth='';redraw()};
+el('clearQueueFilters').onclick=()=>{clearFilterFields();redraw();focusQueue()};
+el('reset').onclick=reset;el('close').onclick=()=>el('detail').close();
+el('excluded').onclick=()=>{showReads=false;render()};el('all').onclick=()=>{showReads=true;render()};
+el('prev').onclick=()=>{currentPage--;drawQueue()};el('next').onclick=()=>{currentPage++;drawQueue()};
+el('chart').onclick=e=>{
+ const button=e.target.closest('[data-expand]');
+ if(button){
+  const m=button.dataset.expand,opening=!openMonths.has(m);
+  if(opening)openMonths.add(m);else openMonths.delete(m);
+  button.setAttribute('aria-expanded',String(opening));
+  button.querySelector('span').textContent=opening?'▾':'▸';
+  el('month-types-'+m).hidden=!opening;
+  return;
+ }
+ const b=e.target.closest('[data-month]');
+ if(!b)return;
+ const m=b.dataset.month,type=b.dataset.monthType,d=new Date(m+'-01T00:00Z');
+ d.setUTCMonth(d.getUTCMonth()+1,0);
+ el('start').value=[selectedStart,m+'-01'].sort()[1];
+ el('end').value=[selectedEnd,d.toISOString().slice(0,10)].sort()[0];
+ drillMonth=type?m:'';
+ if(type)el('cls').value=type;
+ redraw();
+ if(type)focusQueue();
+};
+el('typesBody').onclick=e=>{const b=e.target.closest('[data-type]');if(b){drillMonth='';el('cls').value=b.dataset.type;redraw()}};
+el('rows').onclick=e=>{const b=e.target.closest('[data-task]');if(b)inspect(Number(b.dataset.task))};
+reset();
+</script></body></html>
