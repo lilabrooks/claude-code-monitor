@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    name: Python ${{ matrix.python }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, python: '3.11'}
+          - {os: ubuntu-latest, python: '3.15'}
+          - {os: windows-latest, python: '3.15'}
+    env:
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -B -S -m unittest -v
+
+  package:
+    name: Package, privacy and demo
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.11'
+      - name: Check tracked files and build a wheel from the source archive
+        run: |
+          python scripts/check_release.py
+          python -m pip install build
+          python -m build
+          python scripts/check_release.py --dist dist
+      - name: Run the installed CLI outside the source tree
+        working-directory: ${{ runner.temp }}
+        run: |
+          python -m venv venv
+          venv/bin/python -m pip install --no-index --no-deps "$GITHUB_WORKSPACE"/dist/*.whl
+          venv/bin/ccmonitor --no-config --projects-dir "$GITHUB_WORKSPACE/examples/demo/projects" --cost --out report
+          venv/bin/ccmonitor dashboard --no-config --from report
+      - run: python scripts/check_release.py --report "$RUNNER_TEMP/report"
+
+  browsers:
+    name: Dashboard browsers
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.11'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Select browser engines
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          engines=chromium
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || ! git rev-parse --verify --quiet "${BASE_SHA}^{commit}" >/dev/null; then
+            engines="chromium firefox webkit"
+          elif ! git diff --quiet "$BASE_SHA" HEAD -- ccmonitor tests/dashboard-browsers.cjs examples/demo .github/workflows/ci.yml; then
+            engines="chromium firefox webkit"
+          fi
+          echo "ENGINES=$engines" >> "$GITHUB_ENV"
+      - name: Install the pinned browser test driver and matching browsers
+        run: |
+          npm install --prefix "$RUNNER_TEMP/browser" --ignore-scripts --no-audit --no-fund playwright-core@1.62.1
+          read -ra engines <<< "$ENGINES"
+          "$RUNNER_TEMP/browser/node_modules/.bin/playwright-core" install --with-deps "${engines[@]}"
+      - name: Exercise the synthetic dashboard
+        run: |
+          python -m ccmonitor --no-config --projects-dir examples/demo/projects --cost --out "$RUNNER_TEMP/report"
+          python -m ccmonitor dashboard --no-config --from "$RUNNER_TEMP/report"
+          read -ra engines <<< "$ENGINES"
+          NODE_PATH="$RUNNER_TEMP/browser/node_modules" node tests/dashboard-browsers.cjs "$RUNNER_TEMP/report/dashboard.html" "${engines[@]}"

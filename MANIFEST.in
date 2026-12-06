@@ -1,10 +1,12 @@
 include .gitignore
 include docs/classifier.md docs/network.md docs/images/demo-dashboard.png
+include docs/images/python-version.svg docs/images/license-mit.svg
 include examples/demo/projects/orchard/archive-season.jsonl
 include examples/demo/projects/orchard/demo.jsonl
 include examples/demo/projects/orchard/demo/subagents/agent-weather.jsonl
 include examples/demo/projects/orchard/demo/subagents/agent-weather.meta.json
 include scripts/reconcile.py
+include scripts/check_release.py
 include tests/__init__.py tests/dashboard-browsers.cjs
 include experiments/classifier-comparison/README.md
 include experiments/classifier-comparison/candidate.txt

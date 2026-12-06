@@ -1,5 +1,8 @@
 # Claude Code Monitor
 
+[![Python 3.11 or newer](docs/images/python-version.svg)](pyproject.toml)
+[![MIT License](docs/images/license-mit.svg)](LICENSE)
+
 See which tasks use the most tokens, how much of that usage comes from cache reads and writes, and where a lower model or effort setting might be worth trying. The CLI reads local Claude Code session files and builds an interactive HTML dashboard. The default workflow runs offline with Python 3.11 or later and the standard library.
 
 ## Why I built this
@@ -113,3 +116,7 @@ Generated reports can contain request text, paths, session identifiers, and mode
 Existing exports that predate the task-owner column need a fresh analyzer run before rendering. To run the offline tests, use `python3 -B -m unittest`. The [reconciliation script](scripts/reconcile.py) can also compare a session against an existing offline ccusage export.
 
 For a browser check, generate the demo above and run `node tests/dashboard-browsers.cjs out/demo/dashboard.html` in a development environment with `playwright-core` and its matching Chromium, Firefox, and WebKit browsers installed. The [browser tests](tests/dashboard-browsers.cjs) open the local file and exercise the cost and token views, month-to-queue navigation, task details, and savings sort at phone, tablet, and desktop widths.
+
+GitHub Actions runs the Python suite on Linux and Windows, builds a wheel from the source archive, and checks the installed CLI against the synthetic demo totals. Chromium runs on every pull request. Dashboard-related changes and manual CI runs also exercise Firefox and WebKit.
+
+Before pushing, run `python3 scripts/check_release.py` after staging your changes. It checks the Git index against the repository’s ignore rules and the audited orchard fixtures and public price table. An intentional fixture or pricing update requires reviewing the new content and updating its recorded Git blob ID in the script.
