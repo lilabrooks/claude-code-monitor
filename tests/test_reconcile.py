@@ -41,3 +41,23 @@ class OfflineComparisonTests(unittest.TestCase):
         code, report = self.compare([100], [100], [{"timestamp": "2026-12-01T11:30:00Z"}])
         self.assertEqual(code, 1, report)
         self.assertIn("unmatched 1", report)
+
+    def test_each_token_category_alone_breaks_a_timestamp_tie(self):
+        fields = {"input": ("inp", "inputTokens"), "cache_write": ("cw5", "cacheCreationTokens"),
+                  "cache_read": ("cr", "cacheReadTokens"), "output": ("out", "outputTokens")}
+        for name, (kw, field) in fields.items():
+            for order in ((100, 200), (200, 100)):
+                with self.subTest(category=name, order=order):
+                    base = dict(inp=0, cw5=0, cr=0, out=0)
+                    records = [_user("2026-12-01T10:00:00Z", "Review the parser")]
+                    records += [_asst(self.timestamp, str(v), "claude-opus-5-5", **{**base, kw: v}) for v in (100, 200)]
+                    fx = Fixture(records)
+                    self.addCleanup(fx.tmp.cleanup)
+                    zero = {"inputTokens": 0, "outputTokens": 0, "cacheReadTokens": 0, "cacheCreationTokens": 0}
+                    export = fx.root / "ccusage.json"
+                    export.write_text(json.dumps([{"timestamp": self.timestamp, **zero, field: v} for v in order]))
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        code = reconcile.main(["s1", "--projects-dir", str(fx.root), "--ccusage", str(export)])
+                    self.assertEqual(code, 0, output.getvalue())
+                    self.assertIn("2 of 2 (ambiguous 0, unmatched 0", output.getvalue())

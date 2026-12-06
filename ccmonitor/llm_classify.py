@@ -43,7 +43,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .classify import POLICY, SIZES, UNKNOWN_CLASS, UNKNOWN_SCOPE, TaskPlan, clean_prompt, plan_tasks, task_id
-from .parse import Dataset, head_tail
+from .parse import Dataset, clip_tail, head_tail
 
 # v2 added scope. v3: no activity line, head+tail prompt, assistant text before short
 # prompts, and an explicit "unknown" scope. v4: assistant_before is the immediately preceding
@@ -115,6 +115,7 @@ class Item:
     task_id: str
     key: str
     payload: dict
+    record_id: tuple[str, str] | None = None  # local cache only: session and prompt UUID
 
 
 @dataclass
@@ -126,6 +127,9 @@ class Result:
     skipped_follow_ups: int = 0
     not_sent_over_limit: int = 0  # uncached tasks left for a later run by --classifier-limit
     cache_rows_ignored: int = 0  # cache rows of another prompt version or scope
+    # task_id -> why a selected task has no answer: "not sent: ..." (pending) or "failed" (heuristic fallback)
+    status: dict = field(default_factory=dict)
+    cache_hits: Counter = field(default_factory=Counter)  # exact | payload | ambiguous (asked again)
     scope: str = "all"
     failed: int = 0
     requests: int = 0
@@ -169,7 +173,7 @@ def payload_for(pl: TaskPlan) -> dict:
     text = clean_prompt(pl.task.prompt)
     before = ""
     if len(text.split()) <= ANTECEDENT_MAX_WORDS:
-        before = re.sub(r"\s+", " ", pl.antecedent).strip()[-ANTECEDENT_CHARS:]
+        before = clip_tail(re.sub(r"\s+", " ", pl.antecedent).strip(), ANTECEDENT_CHARS)
     return {"prompt": head_tail(text, PROMPT_CHARS, PROMPT_TAIL), "previous_prompt": pl.previous_prompt[:PREV_CHARS],
             "assistant_before": before, "omitted": list(dict.fromkeys(o.split(":")[0] for o in pl.omitted))}
 
@@ -208,7 +212,9 @@ def select_items(ds: Dataset, ident: str) -> tuple[list[Item], int]:
         if id(pl) in needed:
             payload = payload_for(pl)
             key = hashlib.sha256(json.dumps([ident, payload], sort_keys=True).encode()).hexdigest()
-            items.append(Item(task_id(pl.task), key, payload))
+            t = pl.task
+            record_id = (t.session_id, t.uuid) if t.session_id and t.uuid else None
+            items.append(Item(task_id(t), key, payload, record_id))
     return items, skipped
 
 
@@ -326,13 +332,34 @@ def _loads_lenient(s: str) -> dict:
 
 # ---------------- cache + driver ----------------
 
+# In one prior format, tied timestamp IDs ended with the full prompt UUID.
+# Earlier formats appended an ordinal; a bare timestamp proves no record identity.
+_LEGACY_UUID_ID = re.compile(
+    r"(.+)@[0-9]{4}-[0-9]{2}-[0-9]{2}T[^@#]+#"
+    r"([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})"
+)
+
+
+def _cached_record_id(row: dict) -> tuple[str, str] | None:
+    if "record_id_v1" in row:
+        pair = row["record_id_v1"]
+        if isinstance(pair, (list, tuple)) and len(pair) == 2 and all(isinstance(s, str) and s for s in pair):
+            return pair[0], pair[1]
+        return None
+    tid = row.get("task_id")
+    match = _LEGACY_UUID_ID.fullmatch(tid) if isinstance(tid, str) else None
+    return (match[1], match[2]) if match else None
+
+
 class Cache:
     """Answers from earlier runs. Rows of another prompt version or scope are ignored, never deleted."""
 
     def __init__(self, path: Path, scope: str = "all"):
         self.path = path
         self.scope = scope
-        self.data: dict[str, dict] = {}
+        self.data: dict[str, dict] = {}  # payload key -> latest row (kept for readers of the old shape)
+        # Each payload has one group per known record and one for rows without a provable owner.
+        self.by_key: dict[str, dict[tuple[str, str] | None, list[dict]]] = {}
         self.ignored = 0  # rows of another version or scope (legacy caches, reused output dirs)
         if path.exists():
             for line in path.read_text().splitlines():
@@ -341,16 +368,64 @@ class Cache:
                     if not isinstance(d, dict) or d.get("v") != PROMPT_VERSION or d.get("scope_id") != scope:
                         self.ignored += isinstance(d, dict)
                         continue  # an older or other-scope answer must not acquire this run's meaning
-                    self.data[d["key"]] = d
+                    self._index(d)
                 except (ValueError, KeyError, TypeError):
                     continue
+
+    def _index(self, r: dict) -> None:
+        self.data[r["key"]] = r
+        groups = self.by_key.setdefault(r["key"], {})
+        groups.setdefault(_cached_record_id(r), []).append(r)
+
+    def lookup(self, record_id: tuple[str, str] | None, key: str) -> tuple[dict | None, str]:
+        """Return a record's own answer when its identity and payload both match.
+
+        Without that evidence only agreement across the payload's answers permits reuse.
+        An unowned row cannot supersede another: the same legacy timestamp may have
+        belonged to two different records before and after an upgrade.
+        """
+        groups = self.by_key.get(key, {})
+        if record_id is not None and record_id in groups:
+            row = _agreed(_current(groups[record_id]))
+            return (row, "exact") if row else (None, "ambiguous")
+        rows = [r for owner, answers in groups.items()
+                for r in (_current(answers) if owner is not None else answers)]
+        row = _agreed(rows) if rows else None
+        return (row, "payload") if row else (None, "ambiguous" if rows else "miss")
 
     def add(self, rows: list[dict]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a") as f:
             for r in rows:
-                self.data[r["key"]] = r
+                self._index(r)
                 f.write(json.dumps(r) + "\n")
+
+
+CONFIDENCE_TOLERANCE = 1e-9  # float representation noise, e.g. 0.1 + 0.2 against 0.3
+
+
+def _current(rows: list) -> list:
+    """One task's rows for one payload, in write order, from its latest superseding answer on."""
+    last = max((i for i, r in enumerate(rows) if r.get("supersedes") is True), default=0)
+    return rows[last:]
+
+
+def _agreed(rows: list) -> dict | None:
+    """The answer when every row gives the same class, scope and confidence, else None.
+
+    Confidences agree within representation noise only, so values on either side of a
+    review threshold never merge. Agreeing rows with different reasons yield the lexically
+    first reason, so the explanation does not depend on row order.
+    """
+    if len({(r.get("class"), r.get("scope")) for r in rows}) != 1:
+        return None
+    confs = [r.get("confidence") for r in rows]
+    if all(isinstance(c, (int, float)) and not isinstance(c, bool) for c in confs):
+        if max(confs) - min(confs) > CONFIDENCE_TOLERANCE:
+            return None
+    elif len(set(map(repr, confs))) != 1:
+        return None
+    return min(rows, key=lambda r: (str(r.get("reason", "")), repr(r.get("confidence"))))
 
 
 def run(ds: Dataset, backend, cache_path: Path, batch_size: int = 25, limit: int | None = None,
@@ -362,15 +437,24 @@ def run(ds: Dataset, backend, cache_path: Path, batch_size: int = 25, limit: int
     res = Result(skipped_follow_ups=skipped, cache_rows_ignored=cache.ignored, scope=scope)
     todo = []
     for it in items:
-        hit = cache.data.get(it.key)
+        hit, how = cache.lookup(it.record_id, it.key)
         if hit:
             res.cached += 1
-            res.overrides[it.task_id] = {**hit, "source": f"{backend.name}:{hit.get('model', '')} (cached)"}
+            res.cache_hits[how] += 1
+            res.overrides[it.task_id] = {**hit, "source": f"{backend.name}:{hit.get('model', '')} (cached)",
+                                         "cache_match": how}
         else:
+            if how == "ambiguous":
+                res.cache_hits["ambiguous"] += 1
             todo.append(it)
     if limit is not None:
         res.not_sent_over_limit = max(0, len(todo) - max(0, limit))
-        todo = todo[-limit:] if limit > 0 else []  # most recent; 0 means no requests
+        kept = todo[-limit:] if limit > 0 else []  # most recent; 0 means no requests
+        for it in todo[:len(todo) - len(kept)]:
+            amb = cache.lookup(it.record_id, it.key)[1] == "ambiguous"
+            res.status[it.task_id] = ("not sent: cached answers for this payload disagree" if amb
+                                      else "not sent: over --classifier-limit")
+        todo = kept
     batches = [todo[i:i + batch_size] for i in range(0, len(todo), batch_size)]
     if dry_run:
         res.requests = len(batches)
@@ -393,12 +477,14 @@ def run(ds: Dataset, backend, cache_path: Path, batch_size: int = 25, limit: int
             if d and (d.get("class") in POLICY or d.get("class") == UNKNOWN_CLASS):
                 sc = d.get("scope")
                 rows.append({"key": it.key, "task_id": it.task_id, "class": d["class"], "v": PROMPT_VERSION,
-                             "scope_id": scope,
+                             "scope_id": scope, "record_id_v1": it.record_id,
                              # kept as answered (bounded) so fit_report can tell unknown, missing and invalid apart
                              "scope": (_CTRL.sub(" ", sc)[:20] if isinstance(sc, str) else
                                        None if sc is None else INVALID_SCOPE),
                              "confidence": max(0.0, min(1.0, float(d.get("confidence", 0)))),
-                             "reason": _CTRL.sub(" ", str(d.get("reason", "")))[:120], "model": backend.model})
+                             "reason": _CTRL.sub(" ", str(d.get("reason", "")))[:120], "model": backend.model,
+                             # a fresh answer replaces this task's earlier answers for this payload
+                             "supersedes": True})
         return batch, rows, usage
 
     with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
@@ -410,7 +496,10 @@ def run(ds: Dataset, backend, cache_path: Path, batch_size: int = 25, limit: int
                 batch, rows, usage = f.result()
             except Exception as e:  # one bad batch falls back to the heuristic, the rest continue
                 res.errors.append(str(e)[:300])
+                res.status.update((it.task_id, "failed") for it in b)
                 continue
+            answered = {r["task_id"] for r in rows}
+            res.status.update((it.task_id, "failed") for it in batch if it.task_id not in answered)
             cache.add(rows)
             for r in rows:
                 res.overrides[r["task_id"]] = {**r, "source": f"{backend.name}:{backend.model}"}

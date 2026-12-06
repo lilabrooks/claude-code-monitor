@@ -23,7 +23,7 @@ Each model request includes the classification instructions, answer schema, and 
 | `prompt` | Up to 1,200 characters of the cleaned request, keeping the start and end of long prompts. |
 | `previous_prompt` | Up to the first 200 characters of the eligible previous user prompt. |
 | `assistant_before` | For requests of 40 words or fewer, up to the last 400 characters of the eligible preceding assistant reply. |
-| `omitted` | Names of context fields withheld by the monitor. |
+| `omitted` | Names of context fields withheld by the monitor: outside `--project`, from another directory, or beyond a context bound (project change, compaction, interrupt, broken link). |
 
 The payload has no separate fields for project paths, session IDs, raw tool results, images, or token counts. **Anything quoted in the excerpts can leave the machine**, including pasted code, secrets, paths, or tool output. The monitor does not redact secrets. `--project` tests each excerpt's source directory. Date filters select usage by call time, so an eligible earlier request or reply can still supply context for an in-window task. [Payload construction](../ccmonitor/llm_classify.py) · [Task and context selection](../ccmonitor/classify.py)
 
@@ -41,6 +41,6 @@ The direct Bedrock request contains date windows, coverage status, counts of act
 
 Reports under `--out` can contain request excerpts, model-generated reasons, paths, identifiers, and usage. With `--cost`, `usage.json` also contains a copy of the effective price table, including any private rates. Sharing the HTML shares its embedded data, including flagged requests hidden by the current filters and the UTC timestamps, token usage, and compaction events on each reported thread.
 
-Model runs append labels, reasons, task identifiers, and cache keys to local `classify-cache*.jsonl` files. These files have no automatic expiry. Files on network mounts or in synced folders follow the storage service's own transfer and retention settings.
+Model runs append labels, reasons, task identifiers, and cache keys to local `classify-cache*.jsonl` files: `classify-cache.jsonl` for unrestricted runs and one `classify-cache.scope-<hash>.jsonl` per `--project` value. A scoped run never reads another scope's file or rows, because an answer can be shaped by the other tasks in its batch. Rows from older classifier versions are ignored, not deleted. These files have no automatic expiry. Files on network mounts or in synced folders follow the storage service's own transfer and retention settings.
 
 Running from an existing checkout requires no package download for the default workflow. Cloning and installing are separate network operations. Git can contact the chosen repository host, and pip can contact its configured package index for build dependencies or the optional Bedrock SDK. The reconciliation script reads an existing ccusage JSON export from disk. It never launches or installs ccusage. [Package dependencies](../pyproject.toml) · [Reconciliation script](../scripts/reconcile.py)

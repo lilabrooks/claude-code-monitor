@@ -26,8 +26,9 @@ import bisect
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from datetime import datetime
 
-from .parse import _INJECTED, ANTECEDENT_KEEP, Call, Dataset, project_matches, related_dirs
+from .parse import _INJECTED, ANTECEDENT_KEEP, Call, Dataset, clip_tail, project_matches, related_dirs
 
 EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 TIERS = ["small", "mid", "top"]
@@ -156,9 +157,14 @@ def _walk(links: dict, start: str | None) -> tuple[str | None, str | None, str]:
     return None, pid, "root"
 
 
-def _by_prompt_id(prompts: list, pid: str | None) -> tuple[str | None, str]:
+def _by_prompt_id(prompts: list, pid: str | None, site_ts=None) -> tuple[str | None, str]:
     if not pid:
         return None, "unattributed: no launch link"
+    if any(e.detail.get("delivered_into") == pid and (site_ts is None or site_ts >= e.detail["enqueued_at"])
+           for e in prompts):
+        # a queued prompt was typed during that turn before the launch, and later records keep
+        # the turn's promptId; a launch from before it was typed still belongs to the turn
+        return None, "unattributed: prompt id spans a queued prompt"
     hits = [e.detail.get("uuid") for e in prompts if e.detail.get("prompt_id") == pid]
     if len(hits) == 1:
         return hits[0], "launch prompt id"
@@ -184,7 +190,12 @@ def _run_owner(ds: Dataset, chain: str, prompts_by_session: dict, memo: dict, st
     tu = (run.tool_use_id or ds.launch_results.get(("run", run.workflow_run))
           or ds.launch_results.get(("agent", run.agent_id)))
     sites = ds.launches.get(tu, []) if tu else []
-    owners, pids, reasons = set(), set(), []
+    # a launch recorded after the run's last record cannot have started it
+    end = max((r.ts for r in ds.links.get(chain, {}).values() if r.ts is not None), default=None)
+    late = [(sc, u) for sc, u in sites if end is not None
+            and (site := ds.links.get(sc, {}).get(u)) is not None and site.ts is not None and site.ts > end]
+    sites = [x for x in sites if x not in late]
+    owners, pids, reasons = set(), {}, []  # pids: promptId -> latest launch time (None if unknown)
     for site_chain, u in sites:
         if site_chain in ds.agents:  # launched by another agent: inherit that agent's owner
             if site_chain == chain:
@@ -199,17 +210,21 @@ def _run_owner(ds: Dataset, chain: str, prompts_by_session: dict, memo: dict, st
         if owner:
             owners.add((run.session_id, owner))
         else:
-            pids.add(pid) if pid else None
+            if pid:
+                site = ds.links.get(site_chain, {}).get(u)
+                t0, t1 = pids.get(pid, False), site.ts if site is not None else None
+                pids[pid] = None if t0 is None or t1 is None else max(t0 or t1, t1)
             reasons.append(f"unattributed: launch ancestry {why}")
     if len(owners) == 1:
         res = (owners.pop(), "launch ancestry" + (" (nested)" if any(c in ds.agents for c, _ in sites) else ""))
     elif len(owners) > 1:
         res = (None, f"unattributed: launch ancestry reaches {len(owners)} prompts")
     elif len(pids) == 1:
-        uuid, how = _by_prompt_id(prompts_by_session.get(run.session_id, []), pids.pop())
+        (pid, site_ts), = pids.items()
+        uuid, how = _by_prompt_id(prompts_by_session.get(run.session_id, []), pid, site_ts)
         res = ((run.session_id, uuid) if uuid else None, how)
     elif not sites:
-        res = (None, "unattributed: no launch link")
+        res = (None, "unattributed: launch recorded after the run ended" if late else "unattributed: no launch link")
     else:
         res = (None, reasons[0] if reasons else "unattributed: no launch link")
     memo[chain] = res
@@ -239,16 +254,25 @@ def attribute(ds: Dataset) -> Attribution:
                          p.detail.get("previous_uuid"), p.detail.get("context_stop", ""))
                     for p in ps]
         index[sid] = ([p.ts for p in ps], ts_tasks)
-        # Task IDs are shared by report rows, classifier answers and worker ownership.
-        # Number timestamp collisions in full transcript order, before any report filters.
-        counts = Counter(t.ts for t in ts_tasks)
+        # Task IDs are shared by report rows, classifier answers and worker ownership, so
+        # they come from the prompt record itself: its own timestamp (a queued prompt's is
+        # when it was typed, which later records cannot move) and, when two records share
+        # it, the record's UUID. Neither file order nor inferred delivery time enters.
+        base = [f"{sid}@{(p.detail.get('enqueued_at') or p.ts).isoformat()}" for p in ps]
+        counts = Counter(base)
         seen = Counter()
-        for t in ts_tasks:
-            if counts[t.ts] > 1:
-                seen[t.ts] += 1
-                t.tid = f"{sid}@{t.ts}#{seen[t.ts]}"
+        for p, t, b in zip(ps, ts_tasks, base):
+            if counts[b] == 1:
+                t.tid = b
+            elif t.uuid:
+                t.tid = f"{b}#{t.uuid}"
+            else:  # old transcripts without record IDs: numbered in transcript order
+                seen[b] += 1
+                t.tid = f"{b}#{seen[b]}"
             if t.uuid:
                 by_uuid[(sid, t.uuid)] = t
+            for a in p.detail.get("aliases", ()):  # a queued copy of this prompt: its replies are this task's
+                by_uuid[(sid, a)] = t
         tasks.extend(ts_tasks)
 
     owners: dict[str, tuple] = {}
@@ -284,6 +308,16 @@ def attribute(ds: Dataset) -> Attribution:
         i = bisect.bisect_right(ts_list, c.ts) - 1
         if i < 0:
             unattributed.append((c, "unattributed: before the first prompt"))
+            continue
+        if i > 0 and ts_list[i - 1] == ts_list[i]:
+            # two prompts at the same instant: time alone cannot choose, and file order must not
+            unattributed.append((c, "unattributed: prompts share a timestamp"))
+            continue
+        if any(e.detail.get("enqueued_at") is not None and e.detail["enqueued_at"] <= c.ts
+               and (e.detail.get("delivered_by") is None or c.ts < e.detail["delivered_by"])
+               for e in prompts_by_session[c.session_id]):
+            # typed but not yet delivered: time alone cannot say which of the two turns this is
+            unattributed.append((c, "unattributed: queued prompt pending"))
             continue
         ts_tasks[i].calls.append(c)
         main_methods["timestamp"] += 1
@@ -431,37 +465,157 @@ def _continuation_words(prompt: str) -> list[str] | None:
 _OFFER = re.compile(r"\b(want me to|should i|shall i|do you want me to|would you like me to|would you like|"
                     r"i can|i could|happy to|ready to|let me know if you want|if you want,? i|say the word|"
                     r"ok(ay)? to|want to)\b", re.I)
-_OFFER_CONTINUE = re.compile(r"\b(continue|keep going|carry on|go on|the rest|remaining|finish|resume|"
-                             r"next (one|file|step|part))\b", re.I)
+# What an offer proposes is read from the words right after the offer phrase. A continuation
+# phrase counts only there, and only when nothing after it names a new action: "want me to
+# continue?" continues; "want me to fix the remaining tests?", "ready to go on top of main" and
+# "should I add the resume rule?" propose something new.
+_OFFER_CONTINUE = re.compile(
+    r"^(?:just |go ahead and )?(?P<verb>continue|keep going|carry on|go on|resume|proceed|finish(?: up)?|"
+    r"do the rest|do the remaining|handle the rest|(?:move|go) on to the next (?:one|file|step|part|section|item|batch)|"
+    r"(?:continue|proceed) (?:to|with) the next (?:one|file|step|part|section|item|batch))\b(?P<rest>.*)$", re.I | re.S)
+# Check each word once; whitespace and these punctuation marks delimit the tail.
+_TAIL_TOKEN = re.compile(r"[^\s,.?!;:)-]+")
+_CONTINUE_WORD = re.compile(
+    r"with|from|where|through|until|on|to|the|rest|remaining|it|that|this|them|"
+    r"there|here|same|way|end|left|off|i|we|you|was|were|now|then|files?|ones?|parts?|"
+    r"steps?|sections?|items?|batch(?:es)?|of|all|review|analysis|pass", re.I)
 _OFFER_ACTION = re.compile(r"\b(implement|fix|apply|write|add|create|open|push|commit|merge|deploy|run|delete|"
                            r"remove|update|change|rename|build|install|release|publish|file|draft|send|start|"
                            r"refactor|migrate|revert|rebase|squash|tag|ship|set up|configure|rewrite|edit|patch|"
                            r"generate|scaffold|test|review|audit|investigate|check|design|plan|document)\w*\b", re.I)
+_ALTERNATIVE = re.compile(r"\b(or|either|alternatively|instead)\b(?!\s+(?:not|no)\b)", re.I)
+_SIGNOFF = re.compile(r"^(let me know|happy to help|hope (this|that) helps|thanks|thank you|cheers|good luck|"
+                      r"enjoy|have a)", re.I)
+SIGNOFF_MAX_WORDS = 15
+
+
+_OFFER_FILLER = {"now", "then", "also", "just", "for", "you", "please", "right", "away", "too", "quickly", "go",
+                 "ahead", "and"}
+_ASKED = re.compile(r"(want me to|should i|shall i|do you want me to|would you like me to|would you like|"
+                    r"ok(ay)? to|want to)$", re.I)  # offers put as a question: what follows is a proposal
+_LEAD_FILLER = re.compile(r"^(?:(?:also|just|now|then|please|still)\s+)+", re.I)
+_CODE = re.compile(r"```.*?(?:```|$)|``[^\n]*?``|`[^`\n]*`", re.S)
+
+
+def _mask_code(text: str) -> str:
+    """Code spans as placeholders: an offer quoted in code is not made, yet `alpha` and `beta` differ."""
+    names: dict[str, str] = {}
+    return _CODE.sub(lambda m: f" code{names.setdefault(m.group(0).strip(), str(len(names) + 1))} ", text)
+
+
+def _works(after: str) -> bool:
+    """The words after an offer phrase propose work: an action, a continuation or a choice."""
+    return _proposal(after) in ("action", "continue", "choice")
+
+
+def _is_signoff(para: str) -> bool:
+    """A short closing paragraph in which every sentence is a pleasantry that asks for no work."""
+    if len(para.split()) > SIGNOFF_MAX_WORDS or para.rstrip().endswith("?"):
+        return False
+    sentences = [x for x in re.split(r"(?<=[.!])\s+", para.strip()) if x]
+    return all(_SIGNOFF.match(x) and not any(_works(x[m.end():]) for m in _OFFER.finditer(x)) for x in sentences)
+
+
+def _offer_paragraph(text: str) -> tuple[str, bool]:
+    """The reply's last paragraph, after dropping short sign-offs, and whether one was dropped.
+
+    Only a paragraph that is all sign-off ("Let me know if you need anything.", "Thanks!") is
+    dropped. "Thanks! Please approve the budget first." asks for something, so it stays, and
+    so does "Let me know if you want me to deploy it."
+    """
+    paras = [p.strip() for p in text.strip().split("\n\n") if p.strip()]
+    skipped = False
+    while len(paras) > 1 and _is_signoff(paras[-1]):
+        paras.pop()
+        skipped = True
+    return (paras[-1] if paras else ""), skipped
+
+
+def _proposal(after: str) -> str:
+    """What the words after one offer phrase propose: "continue" | "action" | "choice" | "unclear"."""
+    after = _LEAD_FILLER.sub("", after.strip(" ,:"))  # "I can also continue" continues
+    if _ALTERNATIVE.search(after):
+        return "choice"
+    m = _OFFER_CONTINUE.match(after)
+    if m and all(_CONTINUE_WORD.fullmatch(word) for word in _TAIL_TOKEN.findall(m.group("rest"))):
+        return "continue"
+    return "action" if _OFFER_ACTION.search(after) else "unclear"
+
+
+# A statement offer whose object starts with one of these proposes no work: "I can see the bug",
+# "happy to help", "ready to go", "let me know if you want anything else".
+_NOT_WORK = {"see", "tell", "imagine", "understand", "confirm", "say", "assure", "guarantee", "think", "help",
+             "go", "answer", "anything", "something", "more", "else", "other", "chat", "talk"}
+# What "say the word and I'll ..." can add without adding work: it starts the offered action.
+_STARTERS = {"", "start", "begin", "proceed", "go", "get started", "get going", "go ahead", "do it", "do that",
+             "do so", "jump in", "kick off", "kick it off", "take care of it", "take care of that", "handle it",
+             "handle that", "sort it out", "get it done", "get that done", "make it happen", "make the change",
+             "make that change", "get on it", "take it from here"}
+_CUE_LEAD = re.compile(r"^(?:(?:and|then|so|i|ll|will|we|can|d|would|shall)\s+)*")
+
+
+def read_offer_detail(text: str) -> tuple[str, str, bool]:
+    """(kind, clause, a sign-off followed the offer). Kinds as in ``read_offer``.
+
+    Every offer phrase in the paragraph is read with the words up to the next offer phrase
+    or the end of its sentence. One proposal is accepted or continued; two or more distinct
+    proposals, or an alternative inside one, are a choice. Code spans are quoted text, not
+    offers, but different spans keep different objects apart. An offer counts as a proposal
+    when it names work; a question offer with an object this reader cannot name still does,
+    and so does a statement offer, unless its object opens with a word that names no work.
+    "Say the word" invites a yes to an offer already made: it is a proposal of its own only
+    when it adds work ("say the word and I'll deploy it too").
+    """
+    para, signoff = _offer_paragraph(_mask_code(text))
+    tail = para[-600:]
+    sentences = [x.strip() for x in re.split(r"(?<=[.?!])\s+", tail) if x.strip()]
+    found = []  # (kind, proposal text, sentence, asked as a question, "say the word", raw words)
+    for sent in sentences:
+        ms = list(_OFFER.finditer(sent))
+        for i, m in enumerate(ms):
+            after = sent[m.end():ms[i + 1].start()] if i + 1 < len(ms) else sent[m.end():]
+            raw = re.sub(r"[^\w\s]", " ", after).lower().split()
+            phrase = m.group(0).lower()
+            found.append((_proposal(after), " ".join(w for w in raw if w not in _OFFER_FILLER), sent,
+                          bool(_ASKED.match(phrase)), phrase == "say the word", raw))
+    if not found:
+        return "none", "", signoff
+
+    def cue_rest(f) -> str:  # "say the word and I'll deploy it" -> "deploy it"
+        return _CUE_LEAD.sub("", " ".join(f[5])).strip()
+
+    def proposes(f) -> bool:
+        if f[0] != "unclear":
+            return True
+        if f[3]:  # "shall I <unrecognised words>?" proposes something this reader cannot name
+            return bool(f[1])
+        rest = cue_rest(f).split() if f[4] else f[5]
+        return bool(rest) and rest[0] not in _NOT_WORK
+
+    real = [f for f in found if proposes(f)]
+    named = {f[1] for f in real if not f[4]}
+    if named:  # beside another offer, a cue counts only when it adds work
+        real = [f for f in real if not f[4] or f[0] == "choice"
+                or not (cue_rest(f) in _STARTERS or f[1] in named
+                        or _CUE_LEAD.sub("", f[1]).strip() in named)]
+    if any(f[0] == "choice" for f in real):
+        return "choice", " ".join(dict.fromkeys(f[2] for f in found)), signoff
+    if len({f[1] for f in real}) > 1:
+        return "choice", " ".join(dict.fromkeys(f[2] for f in real)), signoff
+    kind, _, clause, *_ = real[0] if real else found[-1]
+    return kind, clause, signoff
 
 
 def read_offer(text: str) -> tuple[str, str]:
     """What the assistant's last reply offered: ("none" | "continue" | "action" | "choice" | "unclear", clause).
 
-    Only the reply's last paragraph is read; an offer earlier in a long reply is not the one a
-    bare "yes" answers.
+    Only the reply's last paragraph is read, after dropping a short trailing sign-off; an
+    offer earlier in a long reply is not the one a bare "yes" answers. The proposal is the
+    text after the offer phrase: a continuation only when it opens with a continuation verb
+    and names nothing new; any alternative ("fix it or leave it") is a choice.
     """
-    tail = text.strip().split("\n\n")[-1][-600:] if text.strip() else ""
-    offers = [s.strip() for s in re.split(r"(?<=[.?!])\s+", tail) if _OFFER.search(s)]
-    if not offers:
-        return "none", ""
-    clause = offers[-1]
-    if len(offers) > 1:
-        verbs = [frozenset(v.lower() for v in _OFFER_ACTION.findall(o)) for o in offers]
-        if len({v for v in verbs if v}) > 1:
-            return "choice", " ".join(offers)
-    if _OFFER_CONTINUE.search(clause):
-        return "continue", clause
-    acts = {m.group(0).lower() for m in _OFFER_ACTION.finditer(clause)}
-    if len(acts) >= 2 and re.search(r"\bor\b", clause, re.I):
-        return "choice", clause
-    if acts:
-        return "action", clause
-    return "unclear", clause
+    kind, clause, _ = read_offer_detail(text)
+    return kind, clause
 
 
 @dataclass
@@ -483,13 +637,15 @@ def route_task(prompt: str, signals: dict, parent_ok: bool, antecedent: str) -> 
     words = _continuation_words(prompt) if "slash_command" not in signals else None
     if words is None:
         return Route("direct", "a request of its own")
-    offer, clause = read_offer(antecedent)
+    offer, clause, signoff = read_offer_detail(antecedent)
     if offer == "action":
         return Route("accept", "accepts the single action the assistant offered", clause)
     if offer == "choice":
         return Route("uncertain", "replies to a choice between actions")
     if not parent_ok:
         return Route("uncertain", "no eligible earlier task in this session")
+    if offer == "continue" and signoff:
+        return Route("uncertain", "an offer to continue, followed by a sign-off")
     if offer == "continue":
         return Route("inherit", "continues work the assistant offered to continue")
     if offer == "none" and any(w in _PURE_CONTINUE for w in words):
@@ -642,6 +798,21 @@ class TaskPlan:
     selected: list  # the calls a filter charges to this task
 
 
+def _parent_first(tasks: list) -> list:
+    """Tasks by time, each after the linked prompt it follows (equal times can sit in any file order)."""
+    by = {(t.session_id, t.uuid): t for t in tasks if t.uuid}
+    out, done = [], set()
+    for t in sorted(tasks, key=lambda t: t.ts):
+        stack = []
+        while t is not None and id(t) not in done and t not in stack:
+            stack.append(t)
+            t = by.get((t.session_id, t.previous_uuid)) if t.previous_uuid else None
+        for x in reversed(stack):
+            done.add(id(x))
+            out.append(x)
+    return out
+
+
 def plan_tasks(ds: Dataset) -> tuple[list[TaskPlan], "Attribution", set | None]:
     """Build tasks from unfiltered data, then apply the filter's project and window rules.
 
@@ -656,23 +827,34 @@ def plan_tasks(ds: Dataset) -> tuple[list[TaskPlan], "Attribution", set | None]:
     plans: list[TaskPlan] = []
     by_uuid: dict[tuple, TaskPlan] = {}
     last: dict[str, TaskPlan] = {}
-    # Keep transcript order for simultaneous prompts so a linked parent is visited first.
-    for t in sorted(att.all_tasks, key=lambda t: t.ts):
+    bounds: dict[str, list] = defaultdict(list)  # main-thread compactions and interrupts, for prompts without links
+    for e in src.events:
+        if e.kind in ("compact", "interrupt") and e.chain.startswith("session:"):
+            bounds[e.session_id].append((e.ts, "compaction" if e.kind == "compact" else "interrupt"))
+    for t in _parent_first(att.all_tasks):
         eligible = project_matches(project, t.cwd)
+        stop = t.context_stop
         if t.uuid:  # linked records: the nearest human prompt above, within the context bounds
             prev = by_uuid.get((t.session_id, t.previous_uuid)) if t.previous_uuid else None
-        else:  # records without links (old transcripts): the previous prompt by time
+        else:  # records without links (old transcripts): the previous prompt by time, within the same bounds
             prev = last.get(t.session_id)
+            if prev is not None:
+                lo, hi = datetime.fromisoformat(prev.task.ts), datetime.fromisoformat(t.ts)
+                crossed = sorted(why for x, why in bounds.get(t.session_id, ()) if lo <= x <= hi)
+                if crossed:
+                    prev, stop = None, crossed[0]
+                elif not related_dirs(t.cwd, prev.task.cwd):
+                    prev, stop = None, "project change"
         omitted = []
         prev_text = clean_prompt(prev.task.prompt) if prev and prev.eligible else ""
         if prev and not prev.eligible:
             omitted.append("previous_prompt: outside --project or cwd unknown")
-        if t.context_stop in CONTEXT_BOUNDS:  # an earlier prompt exists or may exist, beyond the bound
-            omitted.append(f"previous_prompt: context stops at {t.context_stop}")
+        if stop in CONTEXT_BOUNDS:  # an earlier prompt exists or may exist, beyond the bound
+            omitted.append(f"previous_prompt: context stops at {stop}")
         parts = t.antecedent_parts or []
         ctx = [(x, c) for x, c in parts if related_dirs(t.cwd, c)]  # the reply's fragments in this project
         kept = [x for x, c in ctx if project_matches(project, c)]
-        ante = "\n".join(kept)[-ANTECEDENT_KEEP:] if parts else (t.antecedent if project is None else "")
+        ante = clip_tail("\n".join(kept), ANTECEDENT_KEEP) if parts else (t.antecedent if project is None else "")
         if len(ctx) < len(parts):
             omitted.append("assistant_before: " + ("part " if ctx else "") + "from another directory")
         if len(kept) < len(ctx):
@@ -710,12 +892,50 @@ def _token_fields(win: list) -> dict:
         "main_cache_write_tokens": sum(c.usage.cache_write for c in main),
         "token_categories": categories(win),
         # what consumed the charged tokens; config_mix / model / effort describe the whole task
-        "selected_config_mix": _mix(win),
+        "selected_config_mix": _selected_mix(win),
+        "selected_config_basis": ("context + output tokens of the selected calls, main thread and workers "
+                                  "('worker:' entries); shares sum to 1 over both"),
     }
 
 
+def _selected_mix(calls) -> dict:
+    pw: Counter = Counter()
+    for c in calls:
+        pw[("worker: " if c.is_subagent else "", c.model.canonical, c.effort)] += c.usage.context + c.usage.output
+    total = sum(pw.values()) or 1
+    return {f"{w}{m} / {e or 'unset'}": round(v / total, 3) for (w, m, e), v in pw.most_common()}
+
+
+def _label_status(row: dict, label_status: dict | None) -> str:
+    """How the row's class/scope was obtained, in one phrase."""
+    src = row["source"]
+    if src == "omitted":
+        return "omitted: prompt outside --project"
+    if src.startswith("inherited") and row["verdict"] == "awaiting classification":
+        return "pending: inherits from a task awaiting classification"
+    if src == "awaiting classification":
+        why = (label_status or {}).get(row["id"], "no answer")
+        return "pending: " + (why.removeprefix("not sent: ") if why != "no answer" else "not classified yet")
+    if src.startswith("inherited"):
+        return "inherited (uncertain)" if "uncertain" in src else "inherited"
+    if "classifier failed" in src:
+        return "heuristic fallback: classifier failed"
+    if src.startswith("heuristic"):
+        return "heuristic: no classifier"
+    if src.endswith("(cached)"):
+        return "classifier answer, cached (" + row.get("signals", {}).get("cache_match", "exact") + " match)"
+    return "classifier answer"
+
+
+def _unknowns(row: dict) -> list:
+    """Which inputs to the verdict are unknown: a model counts as unknown when it has no policy tier."""
+    return [k for k, bad in (("class", row["class"] == UNKNOWN_CLASS), ("scope", row["size"] == UNKNOWN_SCOPE),
+                             ("model", tier_of(row["model"]) is None), ("effort", row["effort"] in ("unset", "", None)))
+            if bad]
+
+
 def fit_report(ds: Dataset, min_confidence: float = 0.5, overrides: dict | None = None,
-               *, call_owners: dict | None = None) -> dict:
+               *, call_owners: dict | None = None, label_status: dict | None = None) -> dict:
     """Classify every task and judge its model/effort.
 
     ``overrides`` maps task_id -> {"class", "scope", "confidence", "reason", "source"} from a
@@ -782,12 +1002,15 @@ def fit_report(ds: Dataset, min_confidence: float = 0.5, overrides: dict | None 
             sig = {**sig, "inherited_from_previous_task": True}
         elif o:
             cls, conf, source = o["class"], float(o.get("confidence", 0.0)), o.get("source", "override")
-            sig = {**sig, "classifier_reason": o.get("reason", "")}
+            sig = {**sig, "classifier_reason": o.get("reason", ""),
+                   **({"cache_match": o["cache_match"]} if o.get("cache_match") else {})}
             size, size_source = _scope_of(o)
-        elif r.kind in ("accept", "uncertain") and classifier_mode:
+        elif classifier_mode and (label_status or {}).get(tid) != "failed":
+            # not sent (--classifier-limit, a cache miss) or no answer yet: pending, never a guess
             cls, conf, source = UNKNOWN_CLASS, 0.0, "awaiting classification"
             size, size_source = UNKNOWN_SCOPE, "awaiting classification"
             verdict_override = "awaiting classification"
+            sig = {**sig, "classifier_answer": (label_status or {}).get(tid, "none")}
         elif r.kind == "accept":
             # heuristic: label the offered action, not the bare "yes"
             cls, conf, _ = classify(Task(t.session_id, t.project, t.ts, r.offer, t.calls))
@@ -798,8 +1021,13 @@ def fit_report(ds: Dataset, min_confidence: float = 0.5, overrides: dict | None 
             else:
                 cls, conf, source = UNKNOWN_CLASS, 0.0, "heuristic (action unknown)"
                 size, size_source = UNKNOWN_SCOPE, "unknown"
-        elif classifier_mode:
-            sig = {**sig, "classifier_answer": "missing"}  # source stays "heuristic" for older readers
+        if classifier_mode and (label_status or {}).get(tid) == "failed" and not o:
+            # the request was made and failed or returned no usable answer: the heuristic, labelled as such
+            sig = {**sig, "classifier_answer": "failed"}
+            if source == "heuristic":
+                source = "heuristic (classifier failed)"
+            elif source.startswith("heuristic (") or source.startswith("inherited ("):
+                source = source[:-1] + "; classifier failed)"
         if cls == UNKNOWN_CLASS and not verdict_override:
             verdict_override = "unassessed (action unknown)"
         info[id(pl)] = {"id": tid, "class": cls, "confidence": conf, "size": size, "size_source": size_source,
@@ -822,6 +1050,7 @@ def fit_report(ds: Dataset, min_confidence: float = 0.5, overrides: dict | None 
             "verdict": v if conf >= min_confidence or verdict_override else f"{v} (low confidence)",
             "reasons": reasons, "calls": len(win), "task_calls": len(t.calls),
             "config_mix": mix,  # whole-task main-thread token share per model/effort; the verdict uses the largest
+            "config_mix_basis": "context + output tokens of the whole task's main-thread calls",
             **_token_fields(win),
             "signals": sig,
         })
@@ -844,6 +1073,9 @@ def fit_report(ds: Dataset, min_confidence: float = 0.5, overrides: dict | None 
                  "agent_runs_by_method counts runs with at least one selected call."),
     }
 
+    for r in rows:
+        r["label_status"] = _label_status(r, label_status)
+        r["unknown"] = _unknowns(r)  # which of class, scope, model and effort are unknown
     confident = [r for r in rows if r["confidence"] >= min_confidence]
     by_cs: dict = defaultdict(Counter)
     tok_by: dict = defaultdict(int)
@@ -852,18 +1084,22 @@ def fit_report(ds: Dataset, min_confidence: float = 0.5, overrides: dict | None 
         by_cs[k][r["verdict"]] += 1
         tok_by[(*k, r["verdict"])] += r["uncached_tokens"]
     summary = []
-    for cls in POLICY:
+    for cls in [*POLICY, UNKNOWN_CLASS]:  # a confident "unknown" answer is counted too, never dropped
         for size in [*SIZES, UNKNOWN_SCOPE]:
-            for src in ("request", "footprint"):
+            for src in sorted({k[2] for k in by_cs if k[:2] == (cls, size)}):
                 cnt = by_cs.get((cls, size, src))
                 if not cnt:
                     continue
-                pol = (policy_for(cls, size, relax_only=src == "footprint") if size in SIZES else
-                       ("policy for every size; verdict kept only where they agree",) * 4)
+                if cls == UNKNOWN_CLASS:
+                    applied = "none: class unknown, so model fit is unassessed"
+                elif size in SIZES:
+                    applied = dict(zip(("min_tier", "min_effort", "max_tier", "max_effort"),
+                                       policy_for(cls, size, relax_only=src == "footprint")))
+                else:
+                    applied = "policy for every size; verdict kept only where they agree"
                 summary.append({
                     "class": cls, "size": size, "size_source": src,
-                    "policy_applied": dict(zip(("min_tier", "min_effort", "max_tier", "max_effort"), pol))
-                    if size in SIZES else pol[0],
+                    "policy_applied": applied,
                     "tasks": sum(cnt.values()),
                     "verdicts": dict(cnt),
                     "uncached_tokens_by_verdict": {v: tok_by[(cls, size, src, v)] for v in cnt},
@@ -906,6 +1142,11 @@ def fit_report(ds: Dataset, min_confidence: float = 0.5, overrides: dict | None 
                           "which depend on effort in both directions, so a footprint size only loosens the "
                           "medium policy and never adds a flag."),
             "by_class_and_size": summary,
+            "by_class_and_size_accounting": {
+                "confident_rows": len(confident), "rows_in_groups": sum(g["tasks"] for g in summary),
+                "confident_unknown_class": sum(1 for r in confident if r["class"] == UNKNOWN_CLASS),
+                "label_status": dict(Counter(r["label_status"].split(":")[0] for r in rows)),
+                "note": "every confident row is in exactly one group; unknown-class rows form their own groups"},
             "over_provisioned_top": sorted(over, key=lambda r: -r["uncached_tokens"])[:20],
             "under_provisioned": sorted(under, key=lambda r: -r["uncached_tokens"])[:20],
             "partial_evidence_count": len(partial),
