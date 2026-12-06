@@ -84,6 +84,8 @@ On 12 fresh random development tasks, the production v5 Haiku prompt matched 11 
 
 A separate offline replay used the earlier 48 random tasks and 42 targeted follow-ups to test when a second pass with Sonnet would help. The rule selected accepted or uncertain follow-ups and tasks where production Haiku returned an unknown label or class confidence below 0.5. Using the saved Sonnet answers with the revised prompt added two false flags in each cohort. It recovered one missed flag on the random tasks and none on the follow-ups. These results support keeping Haiku as the optional first pass and deferring automatic escalation to Sonnet. [Escalation replay](https://github.com/lilabrooks/claude-code-monitor/issues/36)
 
+We retained the v5 Haiku prompt and ended testing of the proposed scope wording for focused reviews with several supporting checks. One human reviewer and Sonnet independently labeled six shared development tasks. Agreement between two independent human reviewers remains unmeasured. The separate 24-task holdout stayed sealed, so classifier performance on it also remains unmeasured. [Final classifier decision](https://github.com/lilabrooks/claude-code-monitor/issues/28)
+
 ### Default heuristic against the same frozen labels
 
 In December 2026, a local heuristic scan of the current transcripts was scored against the frozen gold labels of the two later cohorts: the random pilot and all 42 follow-ups. No new labels were made and no provider was called. Every gold task had a heuristic row; eight follow-ups were inherited from heuristic parents.
