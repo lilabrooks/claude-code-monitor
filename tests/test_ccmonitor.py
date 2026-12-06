@@ -2696,6 +2696,30 @@ class OfferStructureTests(unittest.TestCase):
         from ccmonitor.classify import plan_tasks
         return next(p for p in plan_tasks(self._ds(reply))[0] if p.task.prompt == "yes").route.kind
 
+    def test_yes_distinguishes_offered_work_observations_and_continuations(self):
+        cases = {
+            "I can continue. I can answer your question about billing.": "uncertain",
+            "I can fix the parser. I can already see the typo.": "accept",
+            "Shall I continue to the next step?": "inherit",
+            "Shall I continue (with the rest)?": "inherit",
+            "Shall I continue?": "inherit",
+            "I can answer your question about billing.": "accept",
+            "I can answer questions about billing.": "accept",
+            "I can answer.": "uncertain",
+            "I can already see the typo.": "uncertain",
+            "I can fix the parser. I can already see the failed test.": "accept",
+            "I can see the typo and fix it.": "accept",
+            "Shall I continue to the next step and deploy it?": "accept",
+            "Shall I continue (with the rest) or fix it?": "uncertain",
+        }
+        for offer, route in cases.items():
+            with self.subTest(offer=offer):
+                ds = self._ds(offer)
+                sent, tasks = self._classify(ds, AcceptanceRoutingTests._answer)
+                self.assertEqual(tasks[1]["route"], route)
+                self.assertEqual(any(row["prompt"] == "yes" for row in sent), route != "inherit")
+                self.assertEqual(tasks[1]["inherited_from"] is not None, route == "inherit")
+
     def test_offer_after_a_long_code_block_survives_clipping(self):
         from ccmonitor.classify import route_task
         f = self.FENCE
