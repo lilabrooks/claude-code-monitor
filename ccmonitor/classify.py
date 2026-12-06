@@ -249,7 +249,9 @@ def attribute(ds: Dataset) -> Attribution:
     tasks: list[Task] = []
     index: dict[str, tuple[list, list[Task]]] = {}
     by_uuid: dict[tuple, Task] = {}
+    queues_by_session = {}
     for sid, ps in prompts_by_session.items():
+        queues_by_session[sid] = [p for p in ps if p.detail.get("enqueued_at") is not None]
         ps.sort(key=lambda e: e.ts)
         ts_tasks = [Task(sid, "", p.ts.isoformat(), p.detail.get("text", ""), [], p.detail.get("uuid"),
                          p.detail.get("antecedent", ""), p.cwd, p.detail.get("antecedent_parts") or [],
@@ -318,11 +320,14 @@ def attribute(ds: Dataset) -> Attribution:
             # two prompts at the same instant: time alone cannot choose, and file order must not
             unattributed.append((c, "unattributed: prompts share a timestamp"))
             continue
-        if any(e.detail.get("enqueued_at") is not None and e.detail["enqueued_at"] <= c.ts
+        if any(e.detail["enqueued_at"] <= c.ts
                and (e.detail.get("delivered_by") is None or c.ts < e.detail["delivered_by"])
-               for e in prompts_by_session[c.session_id]):
+               for e in queues_by_session[c.session_id]):
             # typed but not yet delivered: time alone cannot say which of the two turns this is
             unattributed.append((c, "unattributed: queued prompt pending"))
+            continue
+        if prompts_by_session[c.session_id][i].detail.get("unordered_queue_delivery"):
+            unattributed.append((c, "unattributed: queued delivery order unresolved"))
             continue
         ts_tasks[i].calls.append(c)
         main_methods["timestamp"] += 1
