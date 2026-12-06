@@ -23,7 +23,7 @@ Open `out/demo/dashboard.html` in a browser. The 17 tasks used **44,232,069 toke
 
 ![Demo dashboard showing estimated cost, potential savings and token usage over two months](docs/images/demo-dashboard.png)
 
-Under **Spend and usage over time**, expand **January** and select **Exploration**. The review queue opens on the frost-alarm lookup. It used 10.27 million tokens across 72 model calls. Switching the main calls to the suggested Sonnet model would price that usage at **$23.57**, down from **$179.23**.
+The dashboard opens in **Summary**. Select the January **Exploration** opportunity to open its filtered review queue in **Details**. **Back to summary** restores your report period and place on the page. The flagged task was a frost-alarm lookup. It used 10.27 million tokens across 72 model calls. Switching the main calls to the suggested Sonnet model would price that usage at **$23.57**, down from **$179.23**.
 
 ## Use your own sessions
 
@@ -38,6 +38,18 @@ Open `out/local/dashboard.html`. Use `--projects-dir` for another transcript dir
 
 Optional model classification sends excerpts to Amazon Bedrock or to the provider configured in your Claude CLI. To preview a Bedrock run locally, use `python3 -m ccmonitor --classifier bedrock --dry-run --since 30d`. [Configuration and installation](docs/configuration.md) · [Network traffic and data handling](docs/network.md)
 
+## Monthly review
+
+In **Details**, open **Monthly review** to see which task types drove spend, how estimated cost per active task changed, and which policy trials have the largest potential savings. The current month compares matching calendar days in UTC. For a full baseline, scan from at least the start of the previous month. Select an opportunity to see its flagged tasks.
+
+From **Summary**, select **Monthly summary and recommendations** to read a saved interpretation or see the commands for generating one with an approved Bedrock model. The dashboard opens the review locally. [Preview the aggregates and generate a narrative](docs/configuration.md#monthly-review)
+
+## Context history
+
+In **Details**, open **Context history** and choose a session’s main thread or a worker. Each call shows its prompt size in tokens, including uncached input, cache reads, and cache writes. Task transitions mark the first observed call with a different owner. Recorded compactions show their trigger and any before/after counts in the transcript. In the demo, a manual compaction on February 1 takes the recorded context from 62,000 to 24,000 tokens.
+
+The timeline is built locally. For an older export, rerun the scan and rebuild the dashboard to include thread and compaction records.
+
 ## Read the review queue
 
 Select a flagged request to see why it was flagged, which model and effort it used, and what the policy suggests trying. Date filters select calls by UTC date. A suggested model change keeps subagents at their recorded rates. An effort-only change leaves estimated cost unchanged.
@@ -50,9 +62,9 @@ Select a flagged request to see why it was flagged, which model and effort it us
 
 | File | Contents |
 |---|---|
-| `usage.json` | Totals and findings. A scan with `--cost` also saves the effective price table, including negotiated rates. |
+| `usage.json` | Totals, findings, thread references, and recorded compactions. A scan with `--cost` also saves the effective price table, including negotiated rates. |
 | `tasks.json` | Request excerpts, labels, confidence, model-fit verdicts, and task totals. |
-| `calls.csv` | Per-call usage and task ownership. An empty owner means the call is unattributed. |
+| `calls.csv` | Per-call usage, thread reference, and task ownership. An empty owner means the call is unattributed. |
 | `dashboard.html` | Standalone dashboard built from the task and call reports, using saved rates from `usage.json` when available. |
 
 [Contributor checks](CONTRIBUTING.md) · [Report a security issue](SECURITY.md)
