@@ -199,6 +199,9 @@ async function checkViewport(browser, engine, width, height) {
     await click('#rows .inspect');
     assert.ok(await page.locator('#detail').isVisible());
     assert.match(await text('#detailBody'), /Why it was flagged/);
+    const from = await page.locator('#start').inputValue();
+    const through = await page.locator('#end').inputValue();
+    assert.equal(await text('#detailDates'), from + ' through ' + through + ' UTC');
     assert.ok(await page.locator('#detail').evaluate(el => {
       const { left, right } = el.getBoundingClientRect();
       return left >= 0 && right <= window.innerWidth && el.scrollWidth <= el.clientWidth + 1;
