@@ -115,7 +115,7 @@ class HeuristicScoreTests(unittest.TestCase):
         self.assertEqual(frozen["verdict_abstained"], 1)
         p = Packet(self, good_rows())
         _, meta, _ = compare.packet(p.root)
-        _, flags, _, _ = compare.heuristic_answers(p.tasks, meta, json.loads(p.tasks.read_bytes()))
+        _, flags, _, _ = compare.heuristic_answers(p.tasks, meta)
         self.assertEqual(flags, {"A1": False, "A2": True, "A3": False, "A4": False})
 
     def test_inherited_row_and_unknown_abstention_are_scored(self):
