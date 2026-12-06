@@ -47,10 +47,12 @@ def good_rows():
         # The frozen policy flags a small architecture task under Opus/max; the exported verdict relaxes a
         # footprint size to the medium bound and does not (the B04 shape).
         row("s@1", "architecture", "small", "right-sized"),
-        # The exported verdict flags where the frozen table, for the same class and size, does not.
+        # The exported verdict flags where the frozen table, for the same class and size, does not (as when the
+        # task's current configuration differs from the archived one the table was frozen with).
         row("s@2", "architecture", "medium", "over-provisioned"),
-        row("s@3", "chore", "small", "over-provisioned", source="inherited (uncertain)", confidence=0.3,
-            parent=link(PARENT)),
+        # fit_report marks a verdict below the 0.5 threshold; the queue must not list it.
+        row("s@3", "chore", "small", "over-provisioned (low confidence)", source="inherited (uncertain)",
+            confidence=0.3, parent=link(PARENT)),
         row("s@4", "unknown", "unknown", "unassessed (action unknown)", source="heuristic (action unknown)",
             confidence=0.0, size_source="unknown"),
     ]
@@ -107,10 +109,14 @@ class HeuristicScoreTests(unittest.TestCase):
         # Frozen: A1 flagged (correct). A2 is right-sized in the table. A3's confidence is below 0.5.
         self.assertEqual((frozen["over_queue_true_positive"], frozen["over_queue_false_positive"],
                           frozen["over_queue_false_negative"]), (1, 0, 1))
-        # Dashboard: A1 not flagged, A2 flagged, A3 flagged by its exported verdict.
-        self.assertEqual((dash["true_positive"], dash["false_positive"], dash["false_negative"]), (1, 1, 1))
+        # Dashboard: A1 not flagged, A2 flagged (exactly "over-provisioned"), A3 not flagged (low confidence).
+        self.assertEqual((dash["true_positive"], dash["false_positive"], dash["false_negative"]), (0, 1, 2))
         self.assertEqual(frozen["verdict_match"], 4)
         self.assertEqual(frozen["verdict_abstained"], 1)
+        p = Packet(self, good_rows())
+        _, meta, _ = compare.packet(p.root)
+        _, flags, _, _ = compare.heuristic_answers(p.tasks, meta, json.loads(p.tasks.read_bytes()))
+        self.assertEqual(flags, {"A1": False, "A2": True, "A3": False, "A4": False})
 
     def test_inherited_row_and_unknown_abstention_are_scored(self):
         report = Packet(self, good_rows()).report()
@@ -191,10 +197,60 @@ class HeuristicScoreTests(unittest.TestCase):
         self.assertEqual(Packet(self, good_rows(), usage_for("heuristic")).report()["classifier_backend"],
                          "heuristic")
         # A model-configured scan whose selected rows look like plain heuristic answers.
-        with self.assertRaisesRegex(ValueError, "bedrock:model"):
+        with self.assertRaisesRegex(ValueError, "other than the heuristic"):
             Packet(self, good_rows(), usage_for("bedrock:model")).report()
-        with self.assertRaisesRegex(ValueError, "No classifier record"):
-            Packet(self, good_rows(), {"findings": []}).report()
+
+    def test_malformed_usage_json_is_refused_not_treated_as_absent(self):
+        no_backend = "no classifier backend"
+        cases = {
+            "empty classifier record": ({"findings": [{"id": "task_fit", "classifier": {}}]}, no_backend),
+            "null backend": (usage_for(None), no_backend),
+            "non-string backend": (usage_for(["heuristic"]), no_backend),
+            "classifier not an object": ({"findings": [{"id": "task_fit", "classifier": "heuristic"}]}, no_backend),
+            "no task_fit finding": ({"findings": []}, "exactly one task_fit"),
+            "two task_fit findings": ({"findings": [usage_for("heuristic")["findings"][0]] * 2},
+                                      "exactly one task_fit"),
+            "findings not a list": ({"findings": {"id": "task_fit"}}, "exactly one task_fit"),
+            "top level not an object": (["heuristic"], "exactly one task_fit"),
+        }
+        for name, (usage, error) in cases.items():
+            with self.subTest(name):
+                with self.assertRaisesRegex(ValueError, error):
+                    Packet(self, good_rows(), usage).report()
+        p = Packet(self, good_rows())
+        (p.scan / "usage.json").write_text('{"findings": [SECRET-TEXT')
+        with self.assertRaisesRegex(ValueError, "not valid JSON") as caught:
+            p.report()
+        self.assertNotIn("SECRET-TEXT", str(caught.exception))
+
+    def test_digest_and_counts_come_from_one_read(self):
+        p = Packet(self, good_rows())
+        first = p.tasks.read_bytes()
+        second = [r if r["id"] != "s@2" else {**r, "verdict": "right-sized"} for r in good_rows()]
+
+        class Snapshot:
+            """A tasks.json whose second read returns different bytes, deterministically."""
+            parent, reads = p.scan, 0
+
+            def _next(self):
+                self.reads += 1
+                return first if self.reads == 1 else json.dumps(second).encode()
+
+            def read_bytes(self):
+                return self._next()
+
+            def read_text(self, *args, **kwargs):
+                return self._next().decode()
+
+            def __str__(self):
+                return str(p.tasks)
+
+        _, meta, labels = compare.packet(p.root)
+        snapshot = Snapshot()
+        report = compare.heuristic_report(snapshot, meta, labels)
+        self.assertEqual(snapshot.reads, 1)
+        self.assertEqual(report["tasks_sha256"], hashlib.sha256(first).hexdigest())
+        self.assertEqual(report["dashboard_flags"]["false_positive"], 1)  # A2 as flagged in the first read
 
     def test_cli_reports_both_scores(self):
         p = Packet(self, good_rows(), usage_for("heuristic"))
@@ -207,6 +263,14 @@ class HeuristicScoreTests(unittest.TestCase):
         self.assertEqual(report["frozen_policy"]["tasks"], 3)
         self.assertEqual(report["frozen_policy"]["over_queue_true_positive"], 1)
         self.assertEqual(report["dashboard_flags"]["false_positive"], 1)
+        self.assertEqual(report["dashboard_flags"]["true_positive"], 0)
+        (p.scan / "usage.json").write_text(json.dumps({"findings": [{"id": "task_fit", "classifier": {}}]}))
+        malformed = subprocess.run([sys.executable, "-B", str(SCRIPT), str(p.root), "heuristic", str(p.tasks)],
+                                   capture_output=True, text=True, cwd=ROOT)
+        self.assertNotEqual(malformed.returncode, 0)
+        self.assertIn("no classifier backend", malformed.stderr)
+        self.assertEqual(malformed.stdout, "")
+        (p.scan / "usage.json").write_text(json.dumps(usage_for("heuristic")))
         bad = subprocess.run([sys.executable, "-B", str(SCRIPT), str(p.root), "heuristic", str(p.tasks),
                               "--exclude", "Z9"], capture_output=True, text=True, cwd=ROOT)
         self.assertNotEqual(bad.returncode, 0)

@@ -122,14 +122,28 @@ INHERITED_SOURCES = {"inherited", "inherited (uncertain)"}
 
 
 def scan_backend(tasks_path):
-    """The classifier recorded in a companion usage.json, or None when there is none to read."""
+    """Validate a companion usage.json. None when there is no file; otherwise it must record the heuristic.
+
+    Errors name the problem, never the file's contents.
+    """
     usage = tasks_path.parent / "usage.json"
     if not usage.exists():
         return None
-    fit = [f for f in read(usage).get("findings", []) if f.get("id") == "task_fit"]
-    if len(fit) != 1 or not isinstance(fit[0].get("classifier"), dict):
-        raise ValueError(f"No classifier record in {usage}")
-    return fit[0]["classifier"].get("classifier")
+    try:
+        data = json.loads(usage.read_bytes())
+    except (ValueError, UnicodeDecodeError):
+        raise ValueError(f"{usage} is not valid JSON") from None
+    findings = data.get("findings") if isinstance(data, dict) else None
+    fit = [f for f in findings if isinstance(f, dict) and f.get("id") == "task_fit"] \
+        if isinstance(findings, list) else []
+    if len(fit) != 1:
+        raise ValueError(f"{usage} needs exactly one task_fit finding")
+    record = fit[0].get("classifier")
+    if not isinstance(record, dict) or not isinstance(record.get("classifier"), str):
+        raise ValueError(f"{usage} has no classifier backend in its task_fit finding")
+    if record["classifier"] != "heuristic":
+        raise ValueError(f"{usage} records a classifier other than the heuristic")
+    return "heuristic"
 
 
 def _check_provenance(rows, row, alias):
@@ -150,17 +164,15 @@ def _check_provenance(rows, row, alias):
         raise ValueError(f"Not a heuristic label ({chain[-1]['source']}): {alias}")
 
 
-def heuristic_answers(tasks_path, meta):
-    """Map each gold task to its row in a local heuristic scan's tasks.json.
+def heuristic_answers(tasks_path, meta, task_rows):
+    """Map each gold task to its row in task_rows, the parsed tasks.json of a local heuristic scan.
 
     Returns per-alias answers for the frozen-policy score, dashboard flags, and (label source,
     size source), plus the backend recorded in usage.json (None when absent: row provenance only).
     """
     backend = scan_backend(tasks_path)
-    if backend is not None and backend != "heuristic":
-        raise ValueError(f"Scan used classifier {backend!r}, not the heuristic")
     rows = {}
-    for r in read(tasks_path):
+    for r in task_rows:
         if r["id"] in rows:
             raise ValueError(f"Duplicate task ID in {tasks_path}")
         rows[r["id"]] = r
@@ -194,10 +206,11 @@ def heuristic_report(tasks_path, meta, labels, exclude=()):
     unknown = set(exclude) - set(labels)
     if unknown:
         raise ValueError(f"Unknown alias to exclude: {', '.join(sorted(unknown))}")
-    answers, flags, origins, backend = heuristic_answers(tasks_path, meta)
+    data = tasks_path.read_bytes()  # read once: the digest describes exactly the bytes scored
+    answers, flags, origins, backend = heuristic_answers(tasks_path, meta, json.loads(data))
     kept = {i: r for i, r in labels.items() if i not in exclude}
     return {
-        "tasks_sha256": digest(tasks_path.read_bytes()),
+        "tasks_sha256": digest(data),
         "classifier_backend": backend or "not checked: no usage.json beside tasks.json; row provenance only",
         "excluded": sorted(exclude),
         "label_sources": dict(Counter(origins[i][0] for i in kept)),
