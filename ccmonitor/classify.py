@@ -934,6 +934,10 @@ def _unknowns(row: dict) -> list:
             if bad]
 
 
+def inherited_confidence(confidence: float) -> float:
+    return round(confidence * 0.9, 2)
+
+
 def fit_report(ds: Dataset, min_confidence: float = 0.5, overrides: dict | None = None,
                *, call_owners: dict | None = None, label_status: dict | None = None) -> dict:
     """Classify every task and judge its model/effort.
@@ -984,7 +988,7 @@ def fit_report(ds: Dataset, min_confidence: float = 0.5, overrides: dict | None 
         def take_parent(cap: float | None):
             nonlocal cls, conf, source, size, size_source, inherited_from, verdict_override
             cls = parent["class"]
-            conf = round(parent["confidence"] * 0.9, 2)
+            conf = inherited_confidence(parent["confidence"])
             if cap is not None:
                 conf = min(conf, cap)
             source = "inherited" if cap is None else "inherited (uncertain)"

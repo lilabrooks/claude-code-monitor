@@ -2433,10 +2433,19 @@ class CacheIdentityMigrationTests(unittest.TestCase):
         item, = llm_classify.select_items(ds, llm_classify.identity(self.Raise()))[0]
         self.assertIsNone(item.record_id)
         path = _cache_rows(Path(tempfile.mkdtemp()) / "cache.jsonl", [
-            {"key": item.key, "task_id": item.task_id, "confidence": c, "supersedes": True}
+            {"key": item.key, "task_id": item.task_id, "class": "chore", "confidence": c, "supersedes": True}
             for c in (0.4, 0.9)])
+        fake = _Seeded({self.PROMPT: {"class": "chore", "scope": "small", "confidence": 0.9}})
+        for _ in range(2):  # fresh answer on this run, still no provable owner when the cache reopens
+            result = llm_classify.run(ds, fake, path)
+            self.assertEqual((result.requests, dict(result.cache_hits)), (1, {"ambiguous": 1}))
+            row, = fit_report(ds, 0.5, result.overrides, label_status=result.status)["tasks"]
+            self.assertEqual(row["verdict"], "over-provisioned")
+        self.assertEqual(fake.calls, 2)
         replay = llm_classify.run(ds, self.Raise(), path, limit=0)
         self.assertEqual((replay.requests, dict(replay.cache_hits)), (0, {"ambiguous": 1}))
+        row, = fit_report(ds, 0.5, replay.overrides, label_status=replay.status)["tasks"]
+        self.assertEqual(row["verdict"], "awaiting classification")
 
 
 class MirrorTraversalTests(unittest.TestCase):
@@ -2554,6 +2563,59 @@ class ConflictRetryTests(unittest.TestCase):
                     res, hits = self._replay(ds, path, **kw)  # cache reopened from disk
                     self.assertEqual((hits, res.requests), ({"exact": 1}, 0), kw)
                 self.assertEqual(res.overrides[it.task_id]["confidence"], 0.8)
+
+    def test_nearby_confidences_across_the_selected_threshold_stay_pending(self):
+        ds = self._ds()
+        for threshold in (0.5, 0.75):
+            confs = [threshold - 1e-10, threshold + 1e-10]
+            for order in (confs, confs[::-1]):
+                path, _ = self._seed(ds, order)
+                result, hits = self._replay(ds, path, min_confidence=threshold)
+                row, = fit_report(ds, threshold, result.overrides, label_status=result.status)["tasks"]
+                self.assertEqual((result.requests, hits, row["verdict"]),
+                                 (0, {"ambiguous": 1}, "awaiting classification"))
+
+    def test_near_tie_cannot_change_an_inherited_verdict(self):
+        ds = load(Fixture([_h(0, self.PROMPT, "A"), _m(1, "work", "A"),
+                           _h(2, "keep going", "B", "work"), _m(3, "more", "B")]).root)
+        # Both scores exceed 0.5, but their continuations inherit 0.49 and 0.50.
+        path, _ = self._seed(ds, [0.55 - 1e-10, 0.55 + 1e-10])
+        result, hits = self._replay(ds, path)
+        rows = fit_report(ds, 0.5, result.overrides, label_status=result.status)["tasks"]
+        self.assertEqual((result.requests, hits), (0, {"ambiguous": 1}))
+        self.assertEqual([(r["route"], r["verdict"]) for r in rows],
+                         [("direct", "awaiting classification"), ("inherit", "awaiting classification")])
+
+    def test_independent_retries_stay_ambiguous_until_a_retry_observes_both(self):
+        ds = self._ds()
+        path, it = self._seed(ds, [0.1, 0.2])
+        original = path.read_text()
+        siblings = []
+        for confidence in (0.4, 0.9):
+            path.write_text(original)
+            fake = _Seeded({self.PROMPT: {"class": "chore", "scope": "small", "confidence": confidence}})
+            self.assertEqual(llm_classify.run(ds, fake, path).requests, 1)
+            siblings.append(path.read_text().splitlines(keepends=True)[-1])
+        for order in (siblings, siblings[::-1]):
+            path.write_text(original + "".join(order))
+            replay, hits = self._replay(ds, path)
+            row, = fit_report(ds, 0.5, replay.overrides, label_status=replay.status)["tasks"]
+            self.assertEqual((replay.requests, hits, row["verdict"]),
+                             (0, {"ambiguous": 1}, "awaiting classification"))
+            self.assertEqual(llm_classify.run(ds, fake, path).requests, 1)
+            path.write_text("".join(reversed(path.read_text().splitlines(keepends=True))))
+            replay, hits = self._replay(ds, path)
+            self.assertEqual((replay.requests, hits, replay.overrides[it.task_id]["confidence"]),
+                             (0, {"exact": 1}, 0.9))
+
+    def test_legacy_superseding_flags_cannot_order_independent_answers(self):
+        ds = self._ds()
+        for confs in ([0.4, 0.9], [0.9, 0.4]):
+            path, _ = self._seed(ds, confs, supersedes=True)
+            replay, hits = self._replay(ds, path)
+            row, = fit_report(ds, 0.5, replay.overrides, label_status=replay.status)["tasks"]
+            self.assertEqual((replay.requests, hits, row["verdict"]),
+                             (0, {"ambiguous": 1}, "awaiting classification"))
 
     def test_failed_retry_other_tasks_and_other_scopes_leave_it_pending(self):
         ds = self._ds()
