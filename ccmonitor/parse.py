@@ -28,6 +28,7 @@ Transcript facts this parser relies on (checked against real files, Claude Code 
 
 from __future__ import annotations
 
+import bisect
 import json
 import re
 from dataclasses import dataclass, field
@@ -474,6 +475,40 @@ def _prompt_ancestry(chain: str, recs: dict[str, Link], children: dict) -> dict:
     return subtrees
 
 
+def _mark_unordered_queue_candidates(events, queued, ancestry_for):
+    """Mark timestamp candidates a delivered queue could still have followed.
+
+    Before its first dated child the pending-window check already applies. At that
+    bound only the latest candidate can be picked by time. Once a newer prompt
+    arrives strictly after the bound, this queue can no longer overtake it.
+    """
+    bounded = defaultdict(list)
+    for q in queued:
+        end = q.detail["delivered_by"]
+        if end is not None and q.ts < end:
+            bounded[q.session_id].append(q)
+    if not bounded:
+        return
+    prompts = defaultdict(list)
+    for e in events:
+        if e.kind == "prompt" and e.session_id in bounded:
+            prompts[e.session_id].append(e)
+    for sid, queues in bounded.items():
+        ordered = sorted(prompts[sid], key=lambda e: e.ts)
+        times = [e.ts for e in ordered]
+        for q in queues:
+            i = bisect.bisect_right(times, q.detail["delivered_by"]) - 1
+            candidate = ordered[i]
+            if candidate.ts <= q.ts or (i and times[i - 1] == times[i]):
+                continue  # Q itself, or a timestamp tie handled by the attribution rule
+            if candidate.chain == q.chain:
+                tree = ancestry_for(q.chain)
+                before, after = tree.get(q.detail["uuid"]), tree.get(candidate.detail.get("uuid"))
+                if before and after and before[0] < after[0] < before[1]:
+                    continue  # recorded ancestry puts Q before this candidate
+            candidate.detail["unordered_queue_delivery"] = True
+
+
 def _settle_queued(events: list, links: dict, rec_ts: dict) -> tuple[list, dict]:
     """One event per prompt record, queued deliveries dated, mirrored copies mapped.
 
@@ -537,16 +572,20 @@ def _settle_queued(events: list, links: dict, rec_ts: dict) -> tuple[list, dict]
             todo.extend(children.get((chain, c), []))
         return False
 
-    ancestry: dict = {}  # build once, only for chains with a candidate mirror
+    ancestry: dict = {}  # build only for chains that need an order check
+
+    def ancestry_for(chain):
+        if chain not in ancestry:
+            ancestry[chain] = _prompt_ancestry(chain, links[chain], children)
+        return ancestry[chain]
 
     def between(chain: str, start, end, queued_uuid: str, mirror_uuid: str) -> bool:
         """Another prompt between the records by time or recorded parentage."""
         lo, hi = min(start, end), max(start, end)
         if any(lo < t < hi for t, u in prompt_times[chain] if u not in (queued_uuid, mirror_uuid)):
             return True
-        if chain not in ancestry:
-            ancestry[chain] = _prompt_ancestry(chain, links[chain], children)
-        first, last = ancestry[chain].get(queued_uuid), ancestry[chain].get(mirror_uuid)
+        tree = ancestry_for(chain)
+        first, last = tree.get(queued_uuid), tree.get(mirror_uuid)
         if first is None or last is None:
             return True  # cyclic or disputed ancestry
         if first[0] > last[0]:
@@ -597,6 +636,7 @@ def _settle_queued(events: list, links: dict, rec_ts: dict) -> tuple[list, dict]
         e.detail["delivered_by"] = max(e.ts, min(kid_ts)) if kid_ts else None
         e.detail["delivered_into"] = (_turn_prompt_id(recs, e.detail.get("parent"))
                                       if recs.get(e.detail.get("parent")) else None)
+    _mark_unordered_queue_candidates(out, queued, ancestry_for)
     return out, alias
 
 

@@ -3147,6 +3147,46 @@ class ResumedCopyAndTimingTests(_CLIHarness, unittest.TestCase):
         self.assertNotIn("w", owners)
         self.assertEqual(unattributed["w"], "unattributed: prompt id spans a queued prompt")
 
+    def test_sibling_inside_queue_interval_has_no_timestamp_owner(self):
+        usage = {"inp": 2, "cw5": 3, "cw1": 1, "cr": 4, "out": 5}
+        queue = [_h(0, "Initial request", "A"), _m(1, "first", "A", **usage),
+                 _delivered(_t(2), "Rename fixture", "Q", "first"), _m(6, "child", "Q", **usage)]
+        sibling = [_h(3, "Check tests", "H", "first"), _m(8, "orphan", "gap", **usage),
+                   _h(9, "Review patch", "J", "H"), _m(10, "latest", "other-gap", **usage)]
+        for parent in (None, "Q", "H"):
+            bridge = [_ids(_tool_result(_t(7), "x", "ok"), "gap", parent)] if parent else []
+            for first, second in ((queue, sibling), (sibling, queue)):
+                root = Fixture(first + bridge, extra_main=second).root
+                att = attribute(load(root))
+                self.assertEqual([(c.key[0], why) for c, why in att.unattributed],
+                                 [] if parent else [("orphan", "unattributed: queued delivery order unresolved")])
+                by_id = {task_id(t): t.uuid for t in att.all_tasks}
+                for project in ((), ("--project", "/work")):
+                    with self.subTest(parent=parent, queue_first=first is queue, project=project):
+                        with tempfile.TemporaryDirectory() as out:
+                            files = self._cli(root, Path(out), "--classifier", "heuristic", *project)
+                        rows = list(csv.DictReader(files["calls.csv"].splitlines()))
+                        owners = {r["ts"]: by_id[r["task_id"]] if r["task_id"] else None for r in rows}
+                        expected = {1: "A", 6: "Q", 8: parent, 10: "J"}
+                        self.assertEqual(owners, {_t(s).replace("Z", "+00:00"): u for s, u in expected.items()})
+                        totals = tuple(sum(int(r[k]) for r in rows) for k in
+                                       ("input", "cache_write_5m", "cache_write_1h", "cache_read", "output"))
+                        self.assertEqual(totals, (8, 12, 4, 16, 20))
+
+    def test_queue_upper_bound_equal_to_prompt_time_uses_recorded_order(self):
+        base = [_h(0, "Initial request", "A"), _m(1, "first", "A"),
+                _delivered(_t(2), "Rename fixture", "Q", "first"), _m(6, "child", "Q"),
+                _m(8, "orphan", "missing")]
+        # Both queues can cover H. Proving Q precedes H settles only that pair.
+        other = [_delivered(_t(4), "Review output", "R", "first"), _m(7, "second-child", "R")]
+        for parent, extra, expected in (("first", [], None), ("Q", [], "H"), ("Q", other, None)):
+            with self.subTest(parent=parent, overlapping=bool(extra)):
+                ds = load(Fixture(base + [_h(6, "Check tests", "H", parent)] + extra).root)
+                att = attribute(ds)
+                owners = {c.key[0]: t.uuid for t in att.tasks for c in t.calls}
+                self.assertEqual(owners.get("orphan"), expected)
+                self.assertEqual(att.main_methods.get("timestamp", 0), int(expected is not None))
+
     def test_later_prompt_cannot_close_a_childless_queue_window(self):
         # Both completions below agree on every original record, including the later
         # response under H. The missing record alone determines who owned 30 calls.
