@@ -1,6 +1,4 @@
-// Optional browser QA. Generate the README demo first, then run from the checkout:
-//   node tests/dashboard-browsers.cjs out/demo/dashboard.html
-// Requires playwright-core and its matching Chromium, Firefox and WebKit browsers.
+// See CONTRIBUTING.md for driver installation and commands to test the README demo.
 // Pass engine names after the HTML path to select a subset, or "chrome" for installed
 // Google Chrome. Set CCM_SCREENSHOTS to an existing directory to save visual evidence.
 const assert = require('node:assert/strict');
