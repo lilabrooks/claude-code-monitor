@@ -2,6 +2,7 @@ include .gitignore
 include SECURITY.md CONTRIBUTING.md docs/configuration.md
 include ci/package.json ci/package-lock.json
 include docs/classifier.md docs/network.md docs/images/demo-dashboard.png
+include docs/images/demo-review-queue-detail.png
 include docs/images/python-version.svg docs/images/license-mit.svg
 include examples/demo/projects/orchard/archive-season.jsonl
 include examples/demo/projects/orchard/demo.jsonl

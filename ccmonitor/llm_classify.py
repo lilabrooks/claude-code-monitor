@@ -276,6 +276,15 @@ class ClaudeCLIBackend:
         return data, usage
 
 
+def bedrock_client(region=None):
+    """Create the direct Bedrock SDK client only when a request is needed."""
+    try:
+        from anthropic import AnthropicBedrockMantle
+    except ImportError as e:  # pragma: no cover - depends on local install
+        raise RuntimeError('the bedrock backend needs: pip install -U "anthropic[bedrock]"') from e
+    return AnthropicBedrockMantle(aws_region=region) if region else AnthropicBedrockMantle()
+
+
 class BedrockBackend:
     """Claude in Amazon Bedrock (bedrock-mantle) via the Anthropic SDK."""
 
@@ -287,11 +296,7 @@ class BedrockBackend:
 
     def _client(self):
         if self.client is None:  # created on first use so --dry-run needs no SDK or credentials
-            try:
-                from anthropic import AnthropicBedrockMantle
-            except ImportError as e:  # pragma: no cover - depends on local install
-                raise RuntimeError('the bedrock backend needs: pip install -U "anthropic[bedrock]"') from e
-            self.client = AnthropicBedrockMantle(aws_region=self.region) if self.region else AnthropicBedrockMantle()
+            self.client = bedrock_client(self.region)
         return self.client
 
     def run(self, text: str) -> tuple[dict, dict]:

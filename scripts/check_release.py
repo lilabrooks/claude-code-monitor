@@ -13,7 +13,7 @@ PUBLIC_DATA = {
     "ccmonitor/assets/pricing.json": "a84c5c77c2fc18806e77209081575a29a997cbab",
     "pricing.json": "cc522c7a9abf4b6b04513598bf0d154a9866ae84",
     "examples/demo/projects/orchard/archive-season.jsonl": "f1408163b69ece8b60b9495ef065d5d6248b6612",
-    "examples/demo/projects/orchard/demo.jsonl": "319b968c9c5f64f509652c1143495735fd67698e",
+    "examples/demo/projects/orchard/demo.jsonl": "72d049ff89b6d8a720cfe21f97ac7e09dd4795b4",
     "examples/demo/projects/orchard/demo/subagents/agent-weather.jsonl": "1d95a68e1ca181cde28e916d17f7c32ae2848282",
     "examples/demo/projects/orchard/demo/subagents/agent-weather.meta.json": "dfd380a6491877c2edd10f2e896aae941e353552",
 }

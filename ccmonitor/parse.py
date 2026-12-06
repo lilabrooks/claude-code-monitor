@@ -95,6 +95,8 @@ class Event:
     kind: str  # "prompt" | "compact" | "api_error"
     detail: dict = field(default_factory=dict)
     cwd: str | None = None
+    is_sidechain: bool = False
+    record_uuid: str | None = None
 
 
 @dataclass
@@ -722,7 +724,8 @@ def load(projects_dir: Path = DEFAULT_PROJECTS_DIR) -> Dataset:
                 elif t == "system" and ts is not None:
                     st = d.get("subtype")
                     if st == "compact_boundary":
-                        events.append(Event(ts, chain, sid, "compact", d.get("compactMetadata") or {}, cwd))
+                        events.append(Event(ts, chain, sid, "compact", d.get("compactMetadata") or {}, cwd,
+                                            is_sidechain=bool(d.get("isSidechain")), record_uuid=d.get("uuid")))
                     elif st == "api_error":
                         events.append(Event(ts, chain, sid, "api_error", {}, cwd))
 
