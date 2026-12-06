@@ -42,7 +42,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .classify import POLICY, SIZES, UNKNOWN_CLASS, UNKNOWN_SCOPE, TaskPlan, clean_prompt, plan_tasks, task_id
+from .classify import (POLICY, SIZES, UNKNOWN_CLASS, UNKNOWN_SCOPE, TaskPlan, clean_prompt,
+                       inherited_confidence, plan_tasks, task_id)
 from .parse import Dataset, clip_tail, head_tail
 
 # v2 added scope. v3: no activity line, head+tail prompt, assistant text before short
@@ -377,7 +378,8 @@ class Cache:
         groups = self.by_key.setdefault(r["key"], {})
         groups.setdefault(_cached_record_id(r), []).append(r)
 
-    def lookup(self, record_id: tuple[str, str] | None, key: str) -> tuple[dict | None, str]:
+    def lookup(self, record_id: tuple[str, str] | None, key: str,
+               min_confidence: float = 0.5) -> tuple[dict | None, str]:
         """Return a record's own answer when its identity and payload both match.
 
         Without that evidence only agreement across the payload's answers permits reuse.
@@ -386,11 +388,11 @@ class Cache:
         """
         groups = self.by_key.get(key, {})
         if record_id is not None and record_id in groups:
-            row = _agreed(_current(groups[record_id]))
+            row = _agreed(_current(groups[record_id]), min_confidence)
             return (row, "exact") if row else (None, "ambiguous")
         rows = [r for owner, answers in groups.items()
                 for r in (_current(answers) if owner is not None else answers)]
-        row = _agreed(rows) if rows else None
+        row = _agreed(rows, min_confidence) if rows else None
         return (row, "payload") if row else (None, "ambiguous" if rows else "miss")
 
     def add(self, rows: list[dict]) -> None:
@@ -400,17 +402,31 @@ class Cache:
                 self._index(r)
                 f.write(json.dumps(r) + "\n")
 
+    def predecessors(self, item: Item) -> list[str]:
+        """Only this task's provably owned, current answers can be retired by its retry."""
+        if item.record_id is None:
+            return []
+        rows = self.by_key.get(item.key, {}).get(item.record_id, [])
+        return sorted({_row_digest(row) for row in _current(rows)})
+
 
 CONFIDENCE_TOLERANCE = 1e-9  # float representation noise, e.g. 0.1 + 0.2 against 0.3
 
 
+def _row_digest(row: dict) -> str:
+    return hashlib.sha256(json.dumps(row, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def _current(rows: list) -> list:
-    """One task's rows for one payload, in write order, from its latest superseding answer on."""
-    last = max((i for i, r in enumerate(rows) if r.get("supersedes") is True), default=0)
-    return rows[last:]
+    """Keep rows no retry for this record and payload explicitly replaced."""
+    replaced = {digest for row in rows if isinstance(row.get("replaces"), list)
+                for digest in row["replaces"] if isinstance(digest, str)}
+    if not replaced:
+        return rows
+    return [row for row in rows if _row_digest(row) not in replaced]
 
 
-def _agreed(rows: list) -> dict | None:
+def _agreed(rows: list, min_confidence: float) -> dict | None:
     """The answer when every row gives the same class, scope and confidence, else None.
 
     Confidences agree within representation noise only, so values on either side of a
@@ -421,7 +437,12 @@ def _agreed(rows: list) -> dict | None:
         return None
     confs = [r.get("confidence") for r in rows]
     if all(isinstance(c, (int, float)) and not isinstance(c, bool) for c in confs):
-        if max(confs) - min(confs) > CONFIDENCE_TOLERANCE:
+        low, high = min(confs), max(confs)
+        if high - low > CONFIDENCE_TOLERANCE or low < min_confidence <= high:
+            return None
+        # The first inherited follow-up rounds its parent's confidence to two decimals.
+        # Equal inherited values also stay equal on every further continuation.
+        if inherited_confidence(low) != inherited_confidence(high):
             return None
     elif len(set(map(repr, confs))) != 1:
         return None
@@ -429,7 +450,7 @@ def _agreed(rows: list) -> dict | None:
 
 
 def run(ds: Dataset, backend, cache_path: Path, batch_size: int = 25, limit: int | None = None,
-        workers: int = 4, dry_run: bool = False) -> Result:
+        workers: int = 4, dry_run: bool = False, min_confidence: float = 0.5) -> Result:
     """Label the selected tasks: cache hits are always used; ``limit`` caps only new requests."""
     scope = scope_of(ds.project)
     items, skipped = select_items(ds, identity(backend, scope))
@@ -437,7 +458,7 @@ def run(ds: Dataset, backend, cache_path: Path, batch_size: int = 25, limit: int
     res = Result(skipped_follow_ups=skipped, cache_rows_ignored=cache.ignored, scope=scope)
     todo = []
     for it in items:
-        hit, how = cache.lookup(it.record_id, it.key)
+        hit, how = cache.lookup(it.record_id, it.key, min_confidence)
         if hit:
             res.cached += 1
             res.cache_hits[how] += 1
@@ -451,7 +472,7 @@ def run(ds: Dataset, backend, cache_path: Path, batch_size: int = 25, limit: int
         res.not_sent_over_limit = max(0, len(todo) - max(0, limit))
         kept = todo[-limit:] if limit > 0 else []  # most recent; 0 means no requests
         for it in todo[:len(todo) - len(kept)]:
-            amb = cache.lookup(it.record_id, it.key)[1] == "ambiguous"
+            amb = cache.lookup(it.record_id, it.key, min_confidence)[1] == "ambiguous"
             res.status[it.task_id] = ("not sent: cached answers for this payload disagree" if amb
                                       else "not sent: over --classifier-limit")
         todo = kept
@@ -464,6 +485,10 @@ def run(ds: Dataset, backend, cache_path: Path, batch_size: int = 25, limit: int
         res.classifier_usage["estimated_input_tokens"] = payload + overhead
         res.classifier_usage["estimated_output_tokens"] = OUTPUT_TOKENS_PER_REQUEST * len(batches)
         return res
+
+    # Take the snapshot before any request starts. Independent retries of the same
+    # history can replace their shared parents, but neither can replace its sibling.
+    replaces = {it.task_id: cache.predecessors(it) for it in todo}
 
     def one(batch: list[Item]):
         data, usage = backend.run(user_message(batch))
@@ -483,8 +508,7 @@ def run(ds: Dataset, backend, cache_path: Path, batch_size: int = 25, limit: int
                                        None if sc is None else INVALID_SCOPE),
                              "confidence": max(0.0, min(1.0, float(d.get("confidence", 0)))),
                              "reason": _CTRL.sub(" ", str(d.get("reason", "")))[:120], "model": backend.model,
-                             # a fresh answer replaces this task's earlier answers for this payload
-                             "supersedes": True})
+                             "replaces": replaces.get(it.task_id, [])})
         return batch, rows, usage
 
     with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:

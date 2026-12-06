@@ -109,7 +109,7 @@ def main(argv: list[str] | None = None) -> int:
             backend = llm_classify.BedrockBackend(a.classifier_model or "anthropic.claude-haiku-5-5",
                                                   a.aws_region, a.classifier_effort)
         res = llm_classify.run(ds, backend, llm_classify.cache_file(a.out, a.project), a.classifier_batch,
-                               a.classifier_limit, a.classifier_workers, a.dry_run)
+                               a.classifier_limit, a.classifier_workers, a.dry_run, min_confidence=a.min_confidence)
         clf_info = {"classifier": f"{backend.name}:{backend.model}", "requests": res.requests,
                     "tasks_attempted": res.attempted, "tasks_returned": res.sent, "tasks_cached": res.cached, "follow_ups_not_sent": res.skipped_follow_ups,
                     "tasks_not_sent_over_limit": res.not_sent_over_limit,
