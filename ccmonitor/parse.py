@@ -299,6 +299,7 @@ class Link:
     msg_id: str | None = None  # assistant records: message id, to gather all text of one response
     cwd: str | None = None  # the record's own working directory
     ts: datetime | None = None  # the record's timestamp
+    parent_conflict: bool = False  # resumed copies disagree about this edge
 
 
 def _components(path: str) -> list[str]:
@@ -405,6 +406,8 @@ def _context(links: dict, texts: dict, chain: str, start: str | None, cwd0: str 
             return None, frags or [], "compaction"
         if rec.kind == "interrupt":
             return None, frags or [], "interrupt"
+        if rec.parent_conflict and (not rec.human or u in same_request):
+            return None, frags or [], "conflicting parents"
         in_reply = rec.kind == "assistant" and (chain, rec.msg_id) in texts
         if in_reply and frags is None:  # one response: judged fragment by fragment, not as a record
             frags, reply_id = list(texts[(chain, rec.msg_id)]), rec.msg_id
@@ -423,12 +426,12 @@ def _context(links: dict, texts: dict, chain: str, start: str | None, cwd0: str 
 def _prompt_ancestry(chain: str, recs: dict[str, Link], children: dict) -> dict:
     """Index each record's subtree interval and number of human prompts on its parent path.
 
-    A missing parent starts a new tree. A parent cycle has no root, so its records and
-    their descendants have no entry. Either endpoint in such a component rules out a merge.
+    A missing parent starts a new tree. A disputed edge or cycle leaves the affected
+    subtree unindexed. Either endpoint in such a component rules out a merge.
     """
     subtrees = {}
     order = 0
-    stack = [(u, 0, None) for u, rec in recs.items() if rec.parent not in recs]
+    stack = [(u, 0, None) for u, rec in recs.items() if rec.parent not in recs and not rec.parent_conflict]
     while stack:
         u, humans, entered = stack.pop()
         if entered is not None:
@@ -448,8 +451,8 @@ def _settle_queued(events: list, links: dict, rec_ts: dict) -> tuple[list, dict]
     record that represents the same prompt, so replies linked under either belong to it.
 
     - A record copied into a resumed file is the same prompt. Copies that disagree merge
-      the same way whatever the file order: the earliest time, the lexically first text, and
-      a working directory or promptId only where every copy agrees (unknown otherwise).
+      the same way whatever the file order: the earliest time and only agreed text, parent,
+      directory and prompt ID.
     - A queued prompt mirrored by an ordinary human record is one prompt. The mirror is the
       record named by ``source_uuid``, or the only same-text child when no response sits
       anywhere under the queued record outside that child's branch (an identical request
@@ -514,7 +517,7 @@ def _settle_queued(events: list, links: dict, rec_ts: dict) -> tuple[list, dict]
             ancestry[chain] = _prompt_ancestry(chain, links[chain], children)
         first, last = ancestry[chain].get(queued_uuid), ancestry[chain].get(mirror_uuid)
         if first is None or last is None:
-            return True  # cyclic ancestry
+            return True  # cyclic or disputed ancestry
         if first[0] > last[0]:
             first, last = last, first
         # In the same subtree the deeper endpoint adds one human. Any more are intervening prompts.
@@ -532,8 +535,11 @@ def _settle_queued(events: list, links: dict, rec_ts: dict) -> tuple[list, dict]
             same = [c for c in kids if (e.chain, c) in ordinary and ordinary[(e.chain, c)].detail.get("text")
                     == e.detail["text"]]
             mirror = same[0] if len(same) == 1 and not responded(e.chain, u, same[0]) else None
-        if mirror and between(e.chain, e.detail["enqueued_at"], ordinary[(e.chain, mirror)].ts, u, mirror):
-            mirror = None  # a request came in between: the later record is a new prompt, not this one
+        if mirror:
+            candidate = ordinary[(e.chain, mirror)]
+            if (e.detail["text"] is None or candidate.detail["text"] is None
+                    or between(e.chain, e.detail["enqueued_at"], candidate.ts, u, mirror)):
+                mirror = None  # disputed records or an intervening prompt keep the requests separate
         if mirror:
             alias[(e.chain, u)] = mirror
             ordinary[(e.chain, mirror)].detail.setdefault("aliases", []).append(u)
@@ -573,10 +579,9 @@ def _merge_copy(kept: "Event", other: "Event") -> None:
     d, o = kept.detail, other.detail
     kept.ts = min(kept.ts, other.ts)
     kept.cwd = _agree(kept.cwd, other.cwd)
-    d["text"] = min(d.get("text") or "", o.get("text") or "")
+    d["text"] = _agree(d.get("text"), o.get("text"))
     d["prompt_id"] = _agree(d.get("prompt_id"), o.get("prompt_id"))
-    if d.get("parent") != o.get("parent"):
-        d["parent"] = min((x for x in (d.get("parent"), o.get("parent")) if x), default=None)
+    d["parent"] = _agree(d.get("parent"), o.get("parent"))
     for k in ("enqueued_at",):
         if d.get(k) is not None and o.get(k) is not None:
             d[k] = min(d[k], o[k])
@@ -586,11 +591,11 @@ def _merge_copy(kept: "Event", other: "Event") -> None:
 
 def _merge_link(a: "Link", b: "Link") -> "Link":
     """Two copies of one record's link, merged the same way in either order."""
-    parent = a.parent if a.parent == b.parent else min((x for x in (a.parent, b.parent) if x), default=None)
-    return Link(parent, _agree(a.prompt_id, b.prompt_id), a.human or b.human,
+    return Link(_agree(a.parent, b.parent), _agree(a.prompt_id, b.prompt_id), a.human or b.human,
                 a.kind if a.kind == b.kind else ("human" if "human" in (a.kind, b.kind) else min(a.kind, b.kind)),
                 _agree(a.msg_id, b.msg_id) if a.msg_id and b.msg_id else (a.msg_id or b.msg_id),
-                _agree(a.cwd, b.cwd), min((x for x in (a.ts, b.ts) if x is not None), default=None))
+                _agree(a.cwd, b.cwd), min((x for x in (a.ts, b.ts) if x is not None), default=None),
+                a.parent_conflict or b.parent_conflict or a.parent != b.parent)
 
 
 def _turn_prompt_id(recs: dict, u: str | None) -> str | None:
@@ -769,8 +774,13 @@ def load(projects_dir: Path = DEFAULT_PROJECTS_DIR) -> Dataset:
     merged = {k: frozenset(v) for k, v in merged.items()}
     for e in events:  # what came just before: "do both" may only make sense with it
         if e.kind == "prompt":
-            prev, frags, stop = _context(links.get(e.chain, {}), texts, e.chain, e.detail.pop("parent", None), e.cwd,
-                                         merged.get(e.chain, frozenset()))
+            recs = links.get(e.chain, {})
+            rec = recs.get(e.detail.get("uuid"))
+            parent = e.detail.pop("parent", None)
+            if rec and rec.parent_conflict:
+                prev, frags, stop = None, [], "conflicting parents"
+            else:
+                prev, frags, stop = _context(recs, texts, e.chain, parent, e.cwd, merged.get(e.chain, frozenset()))
             e.detail["antecedent_parts"] = frags
             e.detail["antecedent"] = clip_tail("\n".join(t for t, c in frags if related_dirs(e.cwd, c)), ANTECEDENT_KEEP)
             e.detail["previous_uuid"] = prev

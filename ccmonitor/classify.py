@@ -113,7 +113,7 @@ class Task:
     session_id: str
     project: str
     ts: str
-    prompt: str
+    prompt: str | None  # None when resumed copies disagree about the request text
     calls: list[Call]
     uuid: str | None = None
     antecedent: str = ""
@@ -152,6 +152,8 @@ def _walk(links: dict, start: str | None) -> tuple[str | None, str | None, str]:
             return None, pid, "broken"
         if rec.human:
             return u, None, "ok"
+        if rec.parent_conflict:
+            return None, None, "conflicting parents"
         pid = pid or rec.prompt_id
         u = rec.parent
     return None, pid, "root"
@@ -295,7 +297,10 @@ def attribute(ds: Dataset) -> Attribution:
                 unattributed.append((c, how))
             continue
         if c.uuid and c.chain in ds.links:  # the response's own ancestry, when it resolves
-            owner, _, _ = _walk(ds.links[c.chain], c.uuid)
+            owner, _, why = _walk(ds.links[c.chain], c.uuid)
+            if why == "conflicting parents":
+                unattributed.append((c, "unattributed: conflicting parents"))
+                continue
             t = by_uuid.get((c.session_id, owner)) if owner else None
             if t:
                 t.calls.append(c)
@@ -341,6 +346,8 @@ def categories(calls) -> dict:
 
 def classify(task: Task) -> tuple[str, float, dict]:
     """Return (class, confidence 0-1, signals)."""
+    if task.prompt is None:
+        return UNKNOWN_CLASS, 0.0, {}
     text = _STRIP.sub(" ", task.prompt)
     scores: Counter = Counter()
     signals: dict = {}
@@ -681,8 +688,8 @@ def task_id(t: Task) -> str:
     return t.tid or f"{t.session_id}@{t.ts}"
 
 
-def clean_prompt(prompt: str) -> str:
-    return re.sub(r"\s+", " ", _STRIP.sub(" ", prompt)).strip()
+def clean_prompt(prompt: str | None) -> str:
+    return re.sub(r"\s+", " ", _STRIP.sub(" ", prompt or "")).strip()
 
 
 def footprint_size(task: Task) -> str:
@@ -781,7 +788,7 @@ def _scope_of(o: dict) -> tuple[str, str]:
 
 
 UNKNOWN_CLASS = "unknown"
-CONTEXT_BOUNDS = ("project change", "compaction", "interrupt", "broken link")
+CONTEXT_BOUNDS = ("project change", "compaction", "interrupt", "broken link", "conflicting parents")
 UNCERTAIN_CONF = 0.3  # cap for a label carried over an uncertain acceptance: below any sensible cutoff
 
 
@@ -789,7 +796,7 @@ UNCERTAIN_CONF = 0.3  # cap for a label carried over an uncertain acceptance: be
 class TaskPlan:
     """Per-task decisions shared by the classifier's selection and the report."""
     task: Task
-    eligible: bool  # the prompt passes --project (no filter: always)
+    eligible: bool  # the prompt text is undisputed and passes --project
     route: Route
     parent: "TaskPlan | None"  # the previous task in the session
     previous_prompt: str  # excerpt sources that fail --project are left out
@@ -832,7 +839,8 @@ def plan_tasks(ds: Dataset) -> tuple[list[TaskPlan], "Attribution", set | None]:
         if e.kind in ("compact", "interrupt") and e.chain.startswith("session:"):
             bounds[e.session_id].append((e.ts, "compaction" if e.kind == "compact" else "interrupt"))
     for t in _parent_first(att.all_tasks):
-        eligible = project_matches(project, t.cwd)
+        in_project = project_matches(project, t.cwd)
+        eligible = in_project and t.prompt is not None
         stop = t.context_stop
         if t.uuid:  # linked records: the nearest human prompt above, within the context bounds
             prev = by_uuid.get((t.session_id, t.previous_uuid)) if t.previous_uuid else None
@@ -848,7 +856,7 @@ def plan_tasks(ds: Dataset) -> tuple[list[TaskPlan], "Attribution", set | None]:
         omitted = []
         prev_text = clean_prompt(prev.task.prompt) if prev and prev.eligible else ""
         if prev and not prev.eligible:
-            omitted.append("previous_prompt: outside --project or cwd unknown")
+            omitted.append("previous_prompt: " + prev.route.reason.removeprefix("prompt "))
         if stop in CONTEXT_BOUNDS:  # an earlier prompt exists or may exist, beyond the bound
             omitted.append(f"previous_prompt: context stops at {stop}")
         parts = t.antecedent_parts or []
@@ -863,7 +871,8 @@ def plan_tasks(ds: Dataset) -> tuple[list[TaskPlan], "Attribution", set | None]:
             _, _, sig = classify(t)
             route = route_task(t.prompt, sig, bool(prev and prev.eligible), ante)
         else:
-            route = Route("omitted", "prompt outside --project or cwd unknown")
+            reason = "conflicting prompt text" if in_project else "prompt outside --project or cwd unknown"
+            route = Route("omitted", reason)
         selected = t.calls if keep is None else [c for c in t.calls if c.key in keep]
         pl = TaskPlan(t, eligible, route, prev, prev_text, ante, omitted, selected)
         plans.append(pl)
@@ -910,7 +919,7 @@ def _label_status(row: dict, label_status: dict | None) -> str:
     """How the row's class/scope was obtained, in one phrase."""
     src = row["source"]
     if src == "omitted":
-        return "omitted: prompt outside --project"
+        return "omitted: " + row["route_reason"].removesuffix(" or cwd unknown")
     if src.startswith("inherited") and row["verdict"] == "awaiting classification":
         return "pending: inherits from a task awaiting classification"
     if src == "awaiting classification":
@@ -962,16 +971,16 @@ def fit_report(ds: Dataset, min_confidence: float = 0.5, overrides: dict | None 
         if not pl.eligible:
             info[id(pl)] = None
             if win:
+                short_reason = r.reason.removesuffix(" or cwd unknown")
                 rows.append({
                     "id": tid, "ts": t.ts, "session": t.session_id,
                     "project": next((c.project for c in win), ""), "prompt": "",
                     "class": UNKNOWN_CLASS, "size": UNKNOWN_SCOPE, "size_source": "omitted", "confidence": 0.0,
                     "source": "omitted", "route": r.kind, "route_reason": r.reason, "inherited_from": None,
-                    "context_omitted": ["prompt: outside --project or cwd unknown"],
+                    "context_omitted": ["prompt: " + r.reason.removeprefix("prompt ")],
                     "model": model, "effort": effort or "unset",
-                    "verdict": "unassessed (prompt outside --project)",
-                    "reasons": ["the prompt that owns these calls is outside --project; its text and any "
-                                "label are not used"],
+                    "verdict": f"unassessed ({short_reason})",
+                    "reasons": [r.reason],
                     "calls": len(win), "task_calls": len(t.calls), "config_mix": mix,
                     **_token_fields(win), "signals": {},
                 })

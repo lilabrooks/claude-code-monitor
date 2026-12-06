@@ -126,7 +126,7 @@ header strong{font-size:19px}h1{font:500 clamp(40px,5.5vw,64px)/1.04 "Baskervvil
     <div><dt>Inherited</dt><dd>A follow-up took its task type from a linked earlier request.</dd></div>
     <div><dt>Heuristic</dt><dd>Local rules assigned the task type using the request wording and recorded activity.</dd></div>
     <div><dt>Awaiting classification</dt><dd>The model classifier has no answer for this task yet. For example, the scan may have reached its classification limit.</dd></div>
-    <div><dt>Omitted</dt><dd>A project-filtered scan skipped this request because it came from outside the selected project or its working directory was unknown.</dd></div>
+    <div><dt>Omitted</dt><dd>The scan skipped classification because resumed records disagree on the request text, or the project filter could not place the request in the selected project. Calls with a known owner still count toward its task.</dd></div>
     <div><dt>Unattributed</dt><dd>These model calls could not be linked to a user request. They count toward usage totals and have no task label.</dd></div>
   </dl>
 </details>

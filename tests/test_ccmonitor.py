@@ -2835,7 +2835,7 @@ class ContextChainTests(unittest.TestCase):
 
 
 
-class ResumedCopyAndTimingTests(unittest.TestCase):
+class ResumedCopyAndTimingTests(_CLIHarness, unittest.TestCase):
     """Follow-up finding 6: one record's copies and the timing evidence give one answer in any order."""
 
     def _view(self, main, extra, project):
@@ -2859,11 +2859,54 @@ class ResumedCopyAndTimingTests(unittest.TestCase):
                 self.assertEqual(first, second)
                 owners, rows, payloads, link_cwd = first
                 self.assertEqual((owners, link_cwd), ({"workcall": "A"}, None))  # the directory is unknown
-                if project:  # it cannot be placed in /work, so its text stays out
-                    self.assertEqual([(r[1], r[2]) for r in rows], [("omitted", "")])
-                    self.assertEqual(payloads, [])
-                else:
-                    self.assertEqual([r[2] for r in rows], ["COPYONE inspect the parser"])
+                self.assertEqual([(r[1], r[2]) for r in rows], [("omitted", "")])
+                self.assertEqual(payloads, [])
+
+    def test_disputed_request_text_is_omitted_from_reports_and_model_requests(self):
+        left = _h(1, "MARKleft investigate the parser", "T")
+        right = _h(1, "MARKright commit the notes", "T")
+        rest = [_m(2, "work", "T"), _h(3, "Inspect the fixture", "F", "work"), _m(4, "follow", "F")]
+        for first, second in ((left, right), (right, left)):
+            root = Fixture([first, *rest], extra_main=[second, first]).root
+            for scope in ((), ("--project", "/work")):
+                with self.subTest(first=first, scope=scope):
+                    self.requests = []
+                    files = self._cli(root, Path(tempfile.mkdtemp()), *scope)
+                    row, follow = json.loads(files["tasks.json"])
+                    self.assertEqual((row["prompt"], row["class"], row["size"], row["verdict"], row["label_status"]),
+                                     ("", "unknown", "unknown", "unassessed (conflicting prompt text)",
+                                      "omitted: conflicting prompt text"))
+                    self.assertEqual((row["calls"], follow["calls"]), (1, 1))
+                    sent, = json.loads(self.requests[0][1].split("\n\n", 1)[1])
+                    self.assertEqual((sent["prompt"], sent["previous_prompt"], sent["omitted"]),
+                                     ("Inspect the fixture", "", ["previous_prompt"]))
+                    for marker in ("MARKleft", "MARKright"):
+                        self.assertNotIn(marker, self._sent() + files["tasks.json"])
+
+    def test_disputed_parent_stops_context_and_billing_at_that_edge(self):
+        left = [_h(3, "keep going", "T", "ra"), _m(7, "unresolved", "A")]
+        right = [_h(3, "keep going", "T", "rb"), _m(7, "unresolved", "B")]
+        rest = [_h(0, "MARKalpha inspect the parser", "A"), _h(1, "MARKbeta inspect the cache", "B"),
+                _m(2, "ra", "A", content=_say("MARKalpha I can edit the parser.")),
+                _m(2, "rb", "B", content=_say("MARKbeta I can edit the cache.")), _m(4, "work", "T")]
+        for first, second in ((left, right), (right, left)):
+            root = Fixture([*rest, *first], extra_main=[*second, *first]).root
+            for project in (None, "/work"):
+                with self.subTest(first=first, project=project):
+                    ds = filter_dataset(load(root), None, None, project, None)
+                    items, _ = llm_classify.select_items(ds, "test")
+                    payload, = [i.payload for i in items if i.payload["prompt"] == "keep going"]
+                    self.assertEqual((payload["previous_prompt"], payload["assistant_before"], payload["omitted"]),
+                                     ("", "", ["previous_prompt"]))
+                    att = attribute(ds.full or ds)
+                    owners = {c.key[0]: t.uuid for t in att.tasks for c in t.calls}
+                    self.assertEqual(owners, {"ra": "A", "rb": "B", "work": "T"})
+                    self.assertEqual([(c.key[0], why) for c, why in att.unattributed],
+                                     [("unresolved", "unattributed: conflicting parents")])
+                    self.assertEqual(len(owners) + len(att.unattributed), len(ds.calls))
+                    row, = [r for r in fit_report(ds)["tasks"] if r["prompt"] == "keep going"]
+                    self.assertEqual((row["route"], row["inherited_from"], row["context_omitted"]),
+                                     ("uncertain", None, ["previous_prompt: context stops at conflicting parents"]))
 
     def test_identical_copies_still_collapse(self):
         one = dict(_h(0, "Inspect the parser", "A"), promptId="p1")
