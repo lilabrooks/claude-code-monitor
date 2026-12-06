@@ -301,6 +301,25 @@ class OwnershipTests(unittest.TestCase):
         self.assertEqual(rep["evidence"]["attribution"]["unattributed_calls"], 0)
         self._check_totals(ds, rep)
 
+    def test_worker_with_launches_owned_by_different_prompts_stays_unattributed(self):
+        main = [_h(0, "Review the parser", "A"), _m(1, "launch-a", "A", content=_launch("shared")),
+                _h(2, "Review the cache", "B", "launch-a"), _m(3, "launch-b", "B", content=_launch("shared"))]
+        worker = [_h(4, "Inspect the fixture", "W"),
+                  _m(5, "worker-call", "W", inp=13, cw5=4, cw1=6, cr=40, out=7)]
+        ds = load(Fixture(main, worker, sub_meta={"toolUseId": "shared"}).root)
+
+        att = attribute(ds)
+        self.assertEqual({t.uuid: [c.key[0] for c in t.calls] for t in att.tasks},
+                         {"A": ["launch-a"], "B": ["launch-b"]})
+        self.assertEqual([(c.key[0], why) for c, why in att.unattributed],
+                         [("worker-call", "unattributed: launch ancestry reaches 2 prompts")])
+        report = fit_report(ds)
+        attribution = report["evidence"]["attribution"]
+        self.assertEqual(attribution["unattributed_calls"], 1)
+        self.assertEqual(attribution["unattributed_tokens"],
+                         {"input": 13, "cache_write": 10, "cache_read": 40, "output": 7})
+        self._check_totals(ds, report)
+
     def test_ambiguous_link_stays_unattributed_and_counts_once(self):
         # The launch record's parent is missing, and the nearest promptId on its chain is
         # carried by two human prompts.
@@ -2814,6 +2833,27 @@ class ContextChainTests(unittest.TestCase):
         lines = [_h(0, "AMARK inspect the example", "A"), _user(_t(2), "[Request interrupted by user]"),
                  _user(_t(3), "Inspect example B"), _m(5, "result", "missing")]
         self._assert(lines, "", lambda _: "", "interrupt", ("AMARK",))
+
+    def test_interrupt_on_the_parent_chain_clears_the_offer_before_yes(self):
+        prompt = "Review the parser"
+        offer = "I can fix the parser."
+        prefix = [_h(0, prompt, "A"), _m(1, "reply", "A", content=_say(offer)),
+                  _h(2, "[Request interrupted by user]", "stop", "reply")]
+        # The marker is present at the same time in both logs. Only the parent of “yes” changes.
+        for parent, route, previous, assistant in (("reply", "accept", prompt, offer),
+                                                    ("stop", "uncertain", "", "")):
+            with self.subTest(parent=parent):
+                lines = prefix + [_h(3, "yes", "B", parent), _m(5, "result", "B")]
+                ds = filter_dataset(load(Fixture(lines).root), *self.WINDOW, None, None)
+                row, = fit_report(ds)["tasks"]
+                self.assertEqual(row["route"], route)
+                items, _ = llm_classify.select_items(ds, "test")
+                item, = items
+                self.assertEqual((item.payload["prompt"], item.payload["previous_prompt"],
+                                  item.payload["assistant_before"]), ("yes", previous, assistant))
+                if parent == "stop":
+                    self.assertIn("previous_prompt: context stops at interrupt", row["context_omitted"])
+                    self.assertIn("previous_prompt", item.payload["omitted"])
 
     def test_compaction_at_either_end_before_a_prompt_without_links(self):
         for at in (0, 3):
