@@ -239,14 +239,16 @@ def dashboard_flag_score(labels, meta, flags):
 
 
 def heuristic_report(tasks_path, meta, labels, exclude=()):
-    unknown = set(exclude) - set(labels)
+    excluded = {alias.strip() for alias in exclude}
+    excluded.discard("")
+    unknown = excluded.difference(labels)
     if unknown:
         raise ValueError(f"Unknown alias to exclude: {', '.join(sorted(unknown))}")
     answers, flags, origins, provenance = heuristic_answers(tasks_path, meta)
-    kept = {i: r for i, r in labels.items() if i not in exclude}
+    kept = {i: r for i, r in labels.items() if i not in excluded}
     return {
         **provenance,
-        "excluded": sorted(exclude),
+        "excluded": sorted(excluded),
         "label_sources": dict(Counter(origins[i][0] for i in kept)),
         "size_sources": dict(Counter(origins[i][1] for i in kept)),
         "frozen_policy": {
@@ -402,7 +404,7 @@ if __name__ == "__main__":
         body, fingerprint = spec(args.root, m, args.arm, b, args.model)
         print(json.dumps({"request_sha256":fingerprint,"body":body},ensure_ascii=False))
     elif args.command == "heuristic":
-        exclude = [a for a in args.exclude.split(",") if a]
+        exclude = args.exclude.split(",")
         print(json.dumps(heuristic_report(args.tasks, meta, labels, exclude), indent=2))
     else:
         print(json.dumps(compare(args.root,m,meta,labels,args.results,args.models),indent=2))
