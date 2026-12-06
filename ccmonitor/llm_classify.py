@@ -43,7 +43,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .classify import POLICY, SIZES, UNKNOWN_CLASS, UNKNOWN_SCOPE, TaskPlan, clean_prompt, plan_tasks, task_id
-from .parse import Dataset, head_tail
+from .parse import Dataset, clip_tail, head_tail
 
 # v2 added scope. v3: no activity line, head+tail prompt, assistant text before short
 # prompts, and an explicit "unknown" scope. v4: assistant_before is the immediately preceding
@@ -172,7 +172,7 @@ def payload_for(pl: TaskPlan) -> dict:
     text = clean_prompt(pl.task.prompt)
     before = ""
     if len(text.split()) <= ANTECEDENT_MAX_WORDS:
-        before = re.sub(r"\s+", " ", pl.antecedent).strip()[-ANTECEDENT_CHARS:]
+        before = clip_tail(re.sub(r"\s+", " ", pl.antecedent).strip(), ANTECEDENT_CHARS)
     return {"prompt": head_tail(text, PROMPT_CHARS, PROMPT_TAIL), "previous_prompt": pl.previous_prompt[:PREV_CHARS],
             "assistant_before": before, "omitted": list(dict.fromkeys(o.split(":")[0] for o in pl.omitted))}
 
@@ -333,6 +333,7 @@ class Cache:
         self.data: dict[str, dict] = {}  # payload key -> latest row (kept for readers of the old shape)
         self.by_task: dict[tuple, list] = {}  # (task_id, payload key) -> that task's own answers
         self.by_key: dict[str, list] = {}  # payload key -> every row with that payload, any task
+        self.key_tasks: dict[str, list] = {}  # payload key -> task IDs with rows for it, first-seen order
         self.ignored = 0  # rows of another version or scope (legacy caches, reused output dirs)
         if path.exists():
             for line in path.read_text().splitlines():
@@ -347,19 +348,28 @@ class Cache:
 
     def _index(self, r: dict) -> None:
         self.data[r["key"]] = r
-        self.by_task.setdefault((r.get("task_id"), r["key"]), []).append(r)
+        own = self.by_task.setdefault((r.get("task_id"), r["key"]), [])
+        if not own:
+            self.key_tasks.setdefault(r["key"], []).append(r.get("task_id"))
+        own.append(r)
         self.by_key.setdefault(r["key"], []).append(r)
 
     def lookup(self, task_id: str, key: str) -> tuple[dict | None, str]:
         """(answer, how): "exact" (this task's own answer), "payload" (other tasks with an
         identical payload, all answering alike), "ambiguous" (identical payloads answered
         differently, so no single answer can be identified), or "miss". Independent of row order.
+
+        A task's own answers for one payload are those from its latest superseding answer on:
+        an answer written by a fresh request replaces every earlier one for that task and
+        payload, so a resolved conflict stays resolved. Other tasks and other project scopes
+        cannot resolve it. Task IDs are record identities, so an ID written under an older
+        numbering cannot be another task's exact match.
         """
         own = self.by_task.get((task_id, key))
         if own:  # this task's answers; several (merged caches, concurrent runs) must agree
-            row = _agreed(own)
+            row = _agreed(_current(own))
             return (row, "exact") if row else (None, "ambiguous")
-        rows = self.by_key.get(key, [])
+        rows = [r for t in self.key_tasks.get(key, ()) for r in _current(self.by_task[(t, key)])]
         row = _agreed(rows) if rows else None
         return (row, "payload") if row else (None, "ambiguous" if rows else "miss")
 
@@ -371,15 +381,31 @@ class Cache:
                 f.write(json.dumps(r) + "\n")
 
 
+CONFIDENCE_TOLERANCE = 1e-9  # float representation noise, e.g. 0.1 + 0.2 against 0.3
+
+
+def _current(rows: list) -> list:
+    """One task's rows for one payload, in write order, from its latest superseding answer on."""
+    last = max((i for i, r in enumerate(rows) if r.get("supersedes") is True), default=0)
+    return rows[last:]
+
+
 def _agreed(rows: list) -> dict | None:
     """The answer when every row gives the same class, scope and confidence, else None.
 
-    Rows that agree but give different reasons yield the lexically first reason, so the
-    explanation does not depend on row order.
+    Confidences agree within representation noise only, so values on either side of a
+    review threshold never merge. Agreeing rows with different reasons yield the lexically
+    first reason, so the explanation does not depend on row order.
     """
-    if len({(r.get("class"), r.get("scope"), r.get("confidence")) for r in rows}) != 1:
+    if len({(r.get("class"), r.get("scope")) for r in rows}) != 1:
         return None
-    return min(rows, key=lambda r: str(r.get("reason", "")))
+    confs = [r.get("confidence") for r in rows]
+    if all(isinstance(c, (int, float)) and not isinstance(c, bool) for c in confs):
+        if max(confs) - min(confs) > CONFIDENCE_TOLERANCE:
+            return None
+    elif len(set(map(repr, confs))) != 1:
+        return None
+    return min(rows, key=lambda r: (str(r.get("reason", "")), repr(r.get("confidence"))))
 
 
 def run(ds: Dataset, backend, cache_path: Path, batch_size: int = 25, limit: int | None = None,
@@ -436,7 +462,9 @@ def run(ds: Dataset, backend, cache_path: Path, batch_size: int = 25, limit: int
                              "scope": (_CTRL.sub(" ", sc)[:20] if isinstance(sc, str) else
                                        None if sc is None else INVALID_SCOPE),
                              "confidence": max(0.0, min(1.0, float(d.get("confidence", 0)))),
-                             "reason": _CTRL.sub(" ", str(d.get("reason", "")))[:120], "model": backend.model})
+                             "reason": _CTRL.sub(" ", str(d.get("reason", "")))[:120], "model": backend.model,
+                             # a fresh answer replaces this task's earlier answers for this payload
+                             "supersedes": True})
         return batch, rows, usage
 
     with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:

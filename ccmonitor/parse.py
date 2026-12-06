@@ -341,6 +341,34 @@ def project_roots(project: str, cwds) -> list[str]:
 
 
 ANTECEDENT_KEEP = 2000
+FENCE = "```"
+CLIP_LINE_SLACK = 200  # how far a cut may move forward to reach a line start
+
+
+_CLOSED_FENCE = re.compile(r"```.*?```", re.S)  # paired from the start: the count before a cut is even here
+
+
+def clip_tail(text: str, limit: int) -> str:
+    """The last ``limit`` characters (at most ``limit`` + 4), cut where Markdown still reads the same.
+
+    A cut close before a line break moves to the line start, so it splits no inline code span
+    or fence marker. When the cut falls inside a fenced block the fence is reopened, and inside
+    an inline span on its line the span is reopened: otherwise a closing marker would open a
+    block of its own and swallow the text after it. Backticks inside closed fences do not count
+    toward the inline span, which matters once whitespace has been collapsed to one line.
+    """
+    if len(text) <= limit:
+        return text
+    cut = len(text) - limit
+    nl = text.find("\n", cut)
+    if nl != -1 and nl + 1 < len(text) and nl - cut < CLIP_LINE_SLACK:
+        cut = nl + 1
+    tail = text[cut:]
+    if text.count(FENCE, 0, cut) % 2:
+        return FENCE + "\n" + tail
+    before = _CLOSED_FENCE.sub("", text[:cut])
+    line = before[before.rfind("\n") + 1:]
+    return "`" + tail if line.count("`") % 2 else tail
 
 
 def related_dirs(a: str | None, b: str | None) -> bool:
@@ -352,7 +380,8 @@ def related_dirs(a: str | None, b: str | None) -> bool:
     return ca[:n] == cb[:n]
 
 
-def _context(links: dict, texts: dict, chain: str, start: str | None, cwd0: str | None) -> tuple:
+def _context(links: dict, texts: dict, chain: str, start: str | None, cwd0: str | None,
+             same_request: frozenset = frozenset()) -> tuple:
     """What came just before a prompt, by parentUuid: (previous human prompt uuid, reply fragments, stop).
 
     The walk goes up from the prompt's parent. The reply is every text fragment, as
@@ -361,8 +390,10 @@ def _context(links: dict, texts: dict, chain: str, start: str | None, cwd0: str 
     whether or not it was billed. The walk stops, returning what it found so far, at a
     compaction, an interrupt marker, a record in an unrelated directory (a project change),
     or a missing record (a resumed file without its history, or another session's record).
+    ``same_request`` holds queued copies that were merged into a human record: they are the
+    same request, not a predecessor, so the walk passes through them to what came before.
     """
-    seen, u, frags = set(), start, None
+    seen, u, frags, reply_id = set(), start, None, None
     while u and u not in seen and len(seen) < 100_000:
         seen.add(u)
         rec = links.get(u)
@@ -374,12 +405,14 @@ def _context(links: dict, texts: dict, chain: str, start: str | None, cwd0: str 
             return None, frags or [], "interrupt"
         in_reply = rec.kind == "assistant" and (chain, rec.msg_id) in texts
         if in_reply and frags is None:  # one response: judged fragment by fragment, not as a record
-            frags = list(texts[(chain, rec.msg_id)])
-            if not any(related_dirs(cwd0, c) for _, c in frags):  # written entirely elsewhere
+            frags, reply_id = list(texts[(chain, rec.msg_id)]), rec.msg_id
+            if (any(not related_dirs(cwd0, c) for _, c in frags)
+                    and not any(c is not None and related_dirs(cwd0, c) for _, c in frags)):
+                # written elsewhere, with no fragment known to be here: nothing older is context
                 return None, frags, "project change"
-        elif not in_reply and not related_dirs(cwd0, rec.cwd):
-            return None, frags or [], "project change"
-        if rec.human:
+        elif not (reply_id is not None and rec.msg_id == reply_id) and not related_dirs(cwd0, rec.cwd):
+            return None, frags or [], "project change"  # any older record from another directory
+        if rec.human and u not in same_request:
             return u, frags or [], "previous prompt"
         u = rec.parent
     return None, frags or [], "start of session"
@@ -391,24 +424,31 @@ def _settle_queued(events: list, links: dict, rec_ts: dict) -> tuple[list, dict]
     Returns (events, alias): alias maps (chain, uuid) of a dropped queued copy to the human
     record that represents the same prompt, so replies linked under either belong to it.
 
-    - A record copied into a resumed file is the same prompt: the first copy is kept.
+    - A record copied into a resumed file is the same prompt. Copies that disagree merge
+      the same way whatever the file order: the earliest time, the lexically first text, and
+      a working directory or promptId only where every copy agrees (unknown otherwise).
     - A queued prompt mirrored by an ordinary human record is one prompt. The mirror is the
-      record named by ``source_uuid``, or the only same-text child when no reply hangs under
-      the queued record (an identical request typed again after a reply is a new prompt).
+      record named by ``source_uuid``, or the only same-text child when no response sits
+      anywhere under the queued record outside that child's branch (an identical request
+      typed again after a response is a new prompt). Either way no other prompt may come
+      between the two. The alias serves ownership only: for context, the merged copy is
+      passed through, so the mirror's predecessor is the queued record's own.
     - A delivery is dated no earlier than the record it is linked under, settled in chain
       order when that record is itself a queued delivery. ``delivered_by`` is the first
-      record under it: between enqueue and that time, time alone cannot say which turn a
-      call belongs to.
+      record under it, or None while there is none: between enqueue and that time, time
+      alone cannot say which turn a call belongs to.
     - ``delivered_into`` is the promptId of the turn it arrived in: records after it keep
       that promptId, so a promptId alone cannot tell the two apart.
     """
-    seen, unique = set(), []
+    copies: dict[tuple, Event] = {}
+    unique = []
     for e in events:
         if e.kind == "prompt" and e.detail.get("uuid"):
             k = (e.chain, e.detail["uuid"])
-            if k in seen:
+            if k in copies:
+                _merge_copy(copies[k], e)
                 continue
-            seen.add(k)
+            copies[k] = e
         unique.append(e)
     ordinary = {(e.chain, e.detail.get("uuid")): e for e in unique
                 if e.kind == "prompt" and not e.detail.get("queued")}
@@ -419,19 +459,46 @@ def _settle_queued(events: list, links: dict, rec_ts: dict) -> tuple[list, dict]
                 children[(chain, rec.parent)].append(u)
     alias: dict = {}
     out, queued = [], []
+    prompt_times: dict[str, list] = defaultdict(list)  # chain -> [(time, uuid)] of every prompt record
+    for e in unique:
+        if e.kind == "prompt":
+            prompt_times[e.chain].append((e.ts, e.detail.get("uuid")))
+
+    def responded(chain: str, u: str, skip: str) -> bool:
+        """A response anywhere under ``u`` outside ``skip``'s branch, up to the next human record."""
+        recs, todo, seen = links.get(chain, {}), [c for c in children.get((chain, u), []) if c != skip], set()
+        while todo and len(seen) < 100_000:
+            c = todo.pop()
+            if c in seen:
+                continue
+            seen.add(c)
+            rec = recs.get(c)
+            if rec is None or rec.human:
+                continue
+            if rec.kind == "assistant":
+                return True
+            todo.extend(children.get((chain, c), []))
+        return False
+
+    def between(chain: str, start, end, ends: set) -> bool:
+        """Another prompt strictly between ``start`` and ``end``."""
+        lo, hi = min(start, end), max(start, end)
+        return any(lo < t < hi for t, x in prompt_times[chain] if x not in ends)
+
     for e in unique:
         if e.kind != "prompt" or not e.detail.get("queued"):
             out.append(e)
             continue
-        u, recs = e.detail["uuid"], links.get(e.chain, {})
+        u = e.detail["uuid"]
         src = e.detail.get("source_uuid")
         mirror = src if src and (e.chain, src) in ordinary else None
         if mirror is None:
             kids = children.get((e.chain, u), [])
             same = [c for c in kids if (e.chain, c) in ordinary and ordinary[(e.chain, c)].detail.get("text")
                     == e.detail["text"]]
-            replies = [c for c in kids if c not in same and recs.get(c) is not None and recs[c].kind == "assistant"]
-            mirror = same[0] if len(same) == 1 and not replies else None
+            mirror = same[0] if len(same) == 1 and not responded(e.chain, u, same[0]) else None
+        if mirror and between(e.chain, e.detail["enqueued_at"], ordinary[(e.chain, mirror)].ts, {u, mirror}):
+            mirror = None  # a request came in between: the later record is a new prompt, not this one
         if mirror:
             alias[(e.chain, u)] = mirror
             ordinary[(e.chain, mirror)].detail.setdefault("aliases", []).append(u)
@@ -454,10 +521,41 @@ def _settle_queued(events: list, links: dict, rec_ts: dict) -> tuple[list, dict]
         u, recs = e.detail["uuid"], links.get(e.chain, {})
         kid_ts = [t for c in children.get((e.chain, u), [])
                   if (t := settled.get((e.chain, c)) or rec_ts.get((e.chain, c))) is not None]
-        e.detail["delivered_by"] = max(e.ts, min(kid_ts)) if kid_ts else e.ts
+        # nothing under it yet: when the delivery ended is unknown, not "at once"
+        e.detail["delivered_by"] = max(e.ts, min(kid_ts)) if kid_ts else None
         e.detail["delivered_into"] = (_turn_prompt_id(recs, e.detail.get("parent"))
                                       if recs.get(e.detail.get("parent")) else None)
     return out, alias
+
+
+def _agree(a, b):
+    """One value for a field two copies of a record give: theirs if equal, else unknown."""
+    return a if a == b else None
+
+
+def _merge_copy(kept: "Event", other: "Event") -> None:
+    """Fold another copy of one prompt record into ``kept``, independent of which came first."""
+    d, o = kept.detail, other.detail
+    kept.ts = min(kept.ts, other.ts)
+    kept.cwd = _agree(kept.cwd, other.cwd)
+    d["text"] = min(d.get("text") or "", o.get("text") or "")
+    d["prompt_id"] = _agree(d.get("prompt_id"), o.get("prompt_id"))
+    if d.get("parent") != o.get("parent"):
+        d["parent"] = min((x for x in (d.get("parent"), o.get("parent")) if x), default=None)
+    for k in ("enqueued_at",):
+        if d.get(k) is not None and o.get(k) is not None:
+            d[k] = min(d[k], o[k])
+    if d.get("source_uuid") != o.get("source_uuid"):
+        d["source_uuid"] = None
+
+
+def _merge_link(a: "Link", b: "Link") -> "Link":
+    """Two copies of one record's link, merged the same way in either order."""
+    parent = a.parent if a.parent == b.parent else min((x for x in (a.parent, b.parent) if x), default=None)
+    return Link(parent, _agree(a.prompt_id, b.prompt_id), a.human or b.human,
+                a.kind if a.kind == b.kind else ("human" if "human" in (a.kind, b.kind) else min(a.kind, b.kind)),
+                _agree(a.msg_id, b.msg_id) if a.msg_id and b.msg_id else (a.msg_id or b.msg_id),
+                _agree(a.cwd, b.cwd), min((x for x in (a.ts, b.ts) if x is not None), default=None))
 
 
 def _turn_prompt_id(recs: dict, u: str | None) -> str | None:
@@ -523,16 +621,19 @@ def load(projects_dir: Path = DEFAULT_PROJECTS_DIR) -> Dataset:
                 queued = None if is_sub or ts is None else _queued_prompt(d)
                 if d.get("uuid"):
                     if ts is not None:
-                        rec_ts[(chain, d["uuid"])] = ts
+                        k = (chain, d["uuid"])
+                        rec_ts[k] = min(rec_ts[k], ts) if k in rec_ts else ts
                     human = not is_sub and ts is not None and (
                         (t == "user" and _is_human_prompt(d)) or queued is not None)
                     msg = d.get("message") if isinstance(d.get("message"), dict) else {}
                     kind = ("human" if human else "compact" if (t == "system" and d.get("subtype") == "compact_boundary")
                             else "interrupt" if t == "user" and _is_interrupt(d)
                             else t if t in ("user", "assistant") else "other")
-                    links.setdefault(chain, {})[d["uuid"]] = Link(
-                        d.get("parentUuid") or d.get("logicalParentUuid"), d.get("promptId"), human, kind,
-                        msg.get("id") if t == "assistant" else None, cwd, ts)
+                    link = Link(d.get("parentUuid") or d.get("logicalParentUuid"), d.get("promptId"), human, kind,
+                                msg.get("id") if t == "assistant" else None, cwd, ts)
+                    recs = links.setdefault(chain, {})
+                    # a record copied into another file: one merged link, whichever file came first
+                    recs[d["uuid"]] = _merge_link(recs[d["uuid"]], link) if d["uuid"] in recs else link
 
                 if t == "assistant":
                     m = d.get("message") if isinstance(d.get("message"), dict) else {}
@@ -549,7 +650,7 @@ def load(projects_dir: Path = DEFAULT_PROJECTS_DIR) -> Dataset:
                     if not is_sub and m.get("id") and not synthetic:  # client status/error text is not a reply
                         text = "\n".join(b.get("text") or "" for b in blocks if b.get("type") == "text")
                         # strip wrappers before any cut: a cut could drop an opening tag and keep a body
-                        text = _ASSISTANT_INJECTED.sub(" ", text).strip()[-ANTECEDENT_KEEP:]
+                        text = clip_tail(_ASSISTANT_INJECTED.sub(" ", text).strip(), ANTECEDENT_KEEP)
                         if text:  # every text fragment of one response, in order, with its own cwd
                             parts = texts.setdefault((chain, m["id"]), [])
                             if all(text != t for t, _ in parts):
@@ -604,6 +705,8 @@ def load(projects_dir: Path = DEFAULT_PROJECTS_DIR) -> Dataset:
                                     chars=_result_chars(b.get("content")),
                                     is_error=bool(b.get("is_error")), cwd=cwd,
                                 ))
+                    if not is_sub and _is_interrupt(d):  # bounds the context of prompts without links
+                        events.append(Event(ts, chain, sid, "interrupt", {}, cwd))
                     if not is_sub and _is_human_prompt(d):
                         events.append(Event(ts, chain, sid, "prompt", {
                             "text": _prompt_text(d), "uuid": d.get("uuid"), "prompt_id": d.get("promptId"),
@@ -624,12 +727,16 @@ def load(projects_dir: Path = DEFAULT_PROJECTS_DIR) -> Dataset:
                         events.append(Event(ts, chain, sid, "api_error", {}, cwd))
 
     events, alias = _settle_queued(events, links, rec_ts)
+    merged: dict = defaultdict(set)  # chain -> queued copies merged into their mirror
+    for chain, u in alias:
+        merged[chain].add(u)
+    merged = {k: frozenset(v) for k, v in merged.items()}
     for e in events:  # what came just before: "do both" may only make sense with it
         if e.kind == "prompt":
-            prev, frags, stop = _context(links.get(e.chain, {}), texts, e.chain, e.detail.pop("parent", None), e.cwd)
-            prev = alias.get((e.chain, prev), prev)
+            prev, frags, stop = _context(links.get(e.chain, {}), texts, e.chain, e.detail.pop("parent", None), e.cwd,
+                                         merged.get(e.chain, frozenset()))
             e.detail["antecedent_parts"] = frags
-            e.detail["antecedent"] = "\n".join(t for t, c in frags if related_dirs(e.cwd, c))[-ANTECEDENT_KEEP:]
+            e.detail["antecedent"] = clip_tail("\n".join(t for t, c in frags if related_dirs(e.cwd, c)), ANTECEDENT_KEEP)
             e.detail["previous_uuid"] = prev
             e.detail["context_stop"] = stop
     ordered = sorted(calls.values(), key=lambda c: c.ts)

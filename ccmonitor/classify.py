@@ -28,7 +28,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime
 
-from .parse import _INJECTED, ANTECEDENT_KEEP, Call, Dataset, project_matches, related_dirs
+from .parse import _INJECTED, ANTECEDENT_KEEP, Call, Dataset, clip_tail, project_matches, related_dirs
 
 EFFORTS = ["low", "medium", "high", "xhigh", "max"]
 TIERS = ["small", "mid", "top"]
@@ -190,6 +190,11 @@ def _run_owner(ds: Dataset, chain: str, prompts_by_session: dict, memo: dict, st
     tu = (run.tool_use_id or ds.launch_results.get(("run", run.workflow_run))
           or ds.launch_results.get(("agent", run.agent_id)))
     sites = ds.launches.get(tu, []) if tu else []
+    # a launch recorded after the run's last record cannot have started it
+    end = max((r.ts for r in ds.links.get(chain, {}).values() if r.ts is not None), default=None)
+    late = [(sc, u) for sc, u in sites if end is not None
+            and (site := ds.links.get(sc, {}).get(u)) is not None and site.ts is not None and site.ts > end]
+    sites = [x for x in sites if x not in late]
     owners, pids, reasons = set(), {}, []  # pids: promptId -> latest launch time (None if unknown)
     for site_chain, u in sites:
         if site_chain in ds.agents:  # launched by another agent: inherit that agent's owner
@@ -219,7 +224,7 @@ def _run_owner(ds: Dataset, chain: str, prompts_by_session: dict, memo: dict, st
         uuid, how = _by_prompt_id(prompts_by_session.get(run.session_id, []), pid, site_ts)
         res = ((run.session_id, uuid) if uuid else None, how)
     elif not sites:
-        res = (None, "unattributed: no launch link")
+        res = (None, "unattributed: launch recorded after the run ended" if late else "unattributed: no launch link")
     else:
         res = (None, reasons[0] if reasons else "unattributed: no launch link")
     memo[chain] = res
@@ -249,14 +254,21 @@ def attribute(ds: Dataset) -> Attribution:
                          p.detail.get("previous_uuid"), p.detail.get("context_stop", ""))
                     for p in ps]
         index[sid] = ([p.ts for p in ps], ts_tasks)
-        # Task IDs are shared by report rows, classifier answers and worker ownership.
-        # Number timestamp collisions in full transcript order, before any report filters.
-        counts = Counter(t.ts for t in ts_tasks)
+        # Task IDs are shared by report rows, classifier answers and worker ownership, so
+        # they come from the prompt record itself: its own timestamp (a queued prompt's is
+        # when it was typed, which later records cannot move) and, when two records share
+        # it, the record's UUID. Neither file order nor inferred delivery time enters.
+        base = [f"{sid}@{(p.detail.get('enqueued_at') or p.ts).isoformat()}" for p in ps]
+        counts = Counter(base)
         seen = Counter()
-        for p, t in zip(ps, ts_tasks):
-            if counts[t.ts] > 1:
-                seen[t.ts] += 1
-                t.tid = f"{sid}@{t.ts}#{seen[t.ts]}"
+        for p, t, b in zip(ps, ts_tasks, base):
+            if counts[b] == 1:
+                t.tid = b
+            elif t.uuid:
+                t.tid = f"{b}#{t.uuid}"
+            else:  # old transcripts without record IDs: numbered in transcript order
+                seen[b] += 1
+                t.tid = f"{b}#{seen[b]}"
             if t.uuid:
                 by_uuid[(sid, t.uuid)] = t
             for a in p.detail.get("aliases", ()):  # a queued copy of this prompt: its replies are this task's
@@ -297,8 +309,12 @@ def attribute(ds: Dataset) -> Attribution:
         if i < 0:
             unattributed.append((c, "unattributed: before the first prompt"))
             continue
-        if any(e.detail.get("enqueued_at") is not None
-               and e.detail["enqueued_at"] <= c.ts < e.detail.get("delivered_by", e.ts)
+        if i > 0 and ts_list[i - 1] == ts_list[i]:
+            # two prompts at the same instant: time alone cannot choose, and file order must not
+            unattributed.append((c, "unattributed: prompts share a timestamp"))
+            continue
+        if any(e.detail.get("enqueued_at") is not None and e.detail["enqueued_at"] <= c.ts
+               and (e.detail.get("delivered_by") is None or c.ts < e.detail["delivered_by"])
                for e in prompts_by_session[c.session_id]):
             # typed but not yet delivered: time alone cannot say which of the two turns this is
             unattributed.append((c, "unattributed: queued prompt pending"))
@@ -476,24 +492,40 @@ _OFFER_FILLER = {"now", "then", "also", "just", "for", "you", "please", "right",
 _ASKED = re.compile(r"(want me to|should i|shall i|do you want me to|would you like me to|would you like|"
                     r"ok(ay)? to|want to)$", re.I)  # offers put as a question: what follows is a proposal
 _LEAD_FILLER = re.compile(r"^(?:(?:also|just|now|then|please|still)\s+)+", re.I)
-_CODE = re.compile(r"```.*?(?:```|$)|`[^`\n]*`", re.S)
+_CODE = re.compile(r"```.*?(?:```|$)|``[^\n]*?``|`[^`\n]*`", re.S)
+
+
+def _mask_code(text: str) -> str:
+    """Code spans as placeholders: an offer quoted in code is not made, yet `alpha` and `beta` differ."""
+    names: dict[str, str] = {}
+    return _CODE.sub(lambda m: f" code{names.setdefault(m.group(0).strip(), str(len(names) + 1))} ", text)
+
+
+def _works(after: str) -> bool:
+    """The words after an offer phrase propose work: an action, a continuation or a choice."""
+    return _proposal(after) in ("action", "continue", "choice")
+
+
+def _is_signoff(para: str) -> bool:
+    """A short closing paragraph in which every sentence is a pleasantry that asks for no work."""
+    if len(para.split()) > SIGNOFF_MAX_WORDS or para.rstrip().endswith("?"):
+        return False
+    sentences = [x for x in re.split(r"(?<=[.!])\s+", para.strip()) if x]
+    return all(_SIGNOFF.match(x) and not any(_works(x[m.end():]) for m in _OFFER.finditer(x)) for x in sentences)
 
 
 def _offer_paragraph(text: str) -> tuple[str, bool]:
     """The reply's last paragraph, after dropping short sign-offs, and whether one was dropped.
 
-    Only text that reads as a sign-off ("Let me know...", "Thanks!") is dropped: a short final
-    instruction ("First, approve the budget.") is what a "yes" answers, so it stays.
+    Only a paragraph that is all sign-off ("Let me know if you need anything.", "Thanks!") is
+    dropped. "Thanks! Please approve the budget first." asks for something, so it stays, and
+    so does "Let me know if you want me to deploy it."
     """
     paras = [p.strip() for p in text.strip().split("\n\n") if p.strip()]
     skipped = False
-    while len(paras) > 1:
-        last = paras[-1]
-        if len(last.split()) <= SIGNOFF_MAX_WORDS and _SIGNOFF.match(last) and not last.rstrip().endswith("?"):
-            paras.pop()
-            skipped = True
-        else:
-            break
+    while len(paras) > 1 and _is_signoff(paras[-1]):
+        paras.pop()
+        skipped = True
     return (paras[-1] if paras else ""), skipped
 
 
@@ -508,37 +540,67 @@ def _proposal(after: str) -> str:
     return "action" if _OFFER_ACTION.search(after) else "unclear"
 
 
+# A statement offer whose object starts with one of these proposes no work: "I can see the bug",
+# "happy to help", "ready to go", "let me know if you want anything else".
+_NOT_WORK = {"see", "tell", "imagine", "understand", "confirm", "say", "assure", "guarantee", "think", "help",
+             "go", "answer", "anything", "something", "more", "else", "other", "chat", "talk"}
+# What "say the word and I'll ..." can add without adding work: it starts the offered action.
+_STARTERS = {"", "start", "begin", "proceed", "go", "get started", "get going", "go ahead", "do it", "do that",
+             "do so", "jump in", "kick off", "kick it off", "take care of it", "take care of that", "handle it",
+             "handle that", "sort it out", "get it done", "get that done", "make it happen", "make the change",
+             "make that change", "get on it", "take it from here"}
+_CUE_LEAD = re.compile(r"^(?:(?:and|then|so|i|ll|will|we|can|d|would|shall)\s+)*")
+
+
 def read_offer_detail(text: str) -> tuple[str, str, bool]:
     """(kind, clause, a sign-off followed the offer). Kinds as in ``read_offer``.
 
     Every offer phrase in the paragraph is read with the words up to the next offer phrase
     or the end of its sentence. One proposal is accepted or continued; two or more distinct
     proposals, or an alternative inside one, are a choice. Code spans are quoted text, not
-    offers.
+    offers, but different spans keep different objects apart. An offer counts as a proposal
+    when it names work; a question offer with an object this reader cannot name still does,
+    and so does a statement offer, unless its object opens with a word that names no work.
+    "Say the word" invites a yes to an offer already made: it is a proposal of its own only
+    when it adds work ("say the word and I'll deploy it too").
     """
-    para, signoff = _offer_paragraph(_CODE.sub(" ", text))
+    para, signoff = _offer_paragraph(_mask_code(text))
     tail = para[-600:]
     sentences = [x.strip() for x in re.split(r"(?<=[.?!])\s+", tail) if x.strip()]
-    found = []  # (kind, proposal text, sentence, asked as a question, a bare cue to accept)
+    found = []  # (kind, proposal text, sentence, asked as a question, "say the word", raw words)
     for sent in sentences:
         ms = list(_OFFER.finditer(sent))
         for i, m in enumerate(ms):
             after = sent[m.end():ms[i + 1].start()] if i + 1 < len(ms) else sent[m.end():]
-            words = re.sub(r"[^\w\s]", " ", after).lower().split()
-            found.append((_proposal(after), " ".join(w for w in words if w not in _OFFER_FILLER), sent,
-                          bool(_ASKED.match(m.group(0))), m.group(0).lower() == "say the word"))
+            raw = re.sub(r"[^\w\s]", " ", after).lower().split()
+            phrase = m.group(0).lower()
+            found.append((_proposal(after), " ".join(w for w in raw if w not in _OFFER_FILLER), sent,
+                          bool(_ASKED.match(phrase)), phrase == "say the word", raw))
     if not found:
         return "none", "", signoff
-    # "I can see the bug" or "say the word" proposes nothing; "shall I <unrecognised words>?"
-    # proposes something this reader cannot name, so it still counts as a proposal
-    real = [f for f in found if f[0] != "unclear" or (f[3] and f[1])]
-    offers = [f for f in real if not f[4]]
-    real = offers or real  # "say the word" invites a yes to the offer before it; alone, it is read as one
+
+    def cue_rest(f) -> str:  # "say the word and I'll deploy it" -> "deploy it"
+        return _CUE_LEAD.sub("", " ".join(f[5])).strip()
+
+    def proposes(f) -> bool:
+        if f[0] != "unclear":
+            return True
+        if f[3]:  # "shall I <unrecognised words>?" proposes something this reader cannot name
+            return bool(f[1])
+        rest = cue_rest(f).split() if f[4] else f[5]
+        return bool(rest) and rest[0] not in _NOT_WORK
+
+    real = [f for f in found if proposes(f)]
+    named = {f[1] for f in real if not f[4]}
+    if named:  # beside another offer, a cue counts only when it adds work
+        real = [f for f in real if not f[4] or f[0] == "choice"
+                or not (cue_rest(f) in _STARTERS or f[1] in named
+                        or _CUE_LEAD.sub("", f[1]).strip() in named)]
     if any(f[0] == "choice" for f in real):
         return "choice", " ".join(dict.fromkeys(f[2] for f in found)), signoff
     if len({f[1] for f in real}) > 1:
         return "choice", " ".join(dict.fromkeys(f[2] for f in real)), signoff
-    kind, _, clause, _, _ = real[0] if real else found[-1]
+    kind, _, clause, *_ = real[0] if real else found[-1]
     return kind, clause, signoff
 
 
@@ -763,10 +825,10 @@ def plan_tasks(ds: Dataset) -> tuple[list[TaskPlan], "Attribution", set | None]:
     plans: list[TaskPlan] = []
     by_uuid: dict[tuple, TaskPlan] = {}
     last: dict[str, TaskPlan] = {}
-    compacts: dict[str, list] = defaultdict(list)  # main-thread compactions, for prompts without links
+    bounds: dict[str, list] = defaultdict(list)  # main-thread compactions and interrupts, for prompts without links
     for e in src.events:
-        if e.kind == "compact" and e.chain.startswith("session:"):
-            compacts[e.session_id].append(e.ts)
+        if e.kind in ("compact", "interrupt") and e.chain.startswith("session:"):
+            bounds[e.session_id].append((e.ts, "compaction" if e.kind == "compact" else "interrupt"))
     for t in _parent_first(att.all_tasks):
         eligible = project_matches(project, t.cwd)
         stop = t.context_stop
@@ -776,8 +838,9 @@ def plan_tasks(ds: Dataset) -> tuple[list[TaskPlan], "Attribution", set | None]:
             prev = last.get(t.session_id)
             if prev is not None:
                 lo, hi = datetime.fromisoformat(prev.task.ts), datetime.fromisoformat(t.ts)
-                if any(lo <= x <= hi for x in compacts.get(t.session_id, ())):
-                    prev, stop = None, "compaction"
+                crossed = sorted(why for x, why in bounds.get(t.session_id, ()) if lo <= x <= hi)
+                if crossed:
+                    prev, stop = None, crossed[0]
                 elif not related_dirs(t.cwd, prev.task.cwd):
                     prev, stop = None, "project change"
         omitted = []
@@ -789,7 +852,7 @@ def plan_tasks(ds: Dataset) -> tuple[list[TaskPlan], "Attribution", set | None]:
         parts = t.antecedent_parts or []
         ctx = [(x, c) for x, c in parts if related_dirs(t.cwd, c)]  # the reply's fragments in this project
         kept = [x for x, c in ctx if project_matches(project, c)]
-        ante = "\n".join(kept)[-ANTECEDENT_KEEP:] if parts else (t.antecedent if project is None else "")
+        ante = clip_tail("\n".join(kept), ANTECEDENT_KEEP) if parts else (t.antecedent if project is None else "")
         if len(ctx) < len(parts):
             omitted.append("assistant_before: " + ("part " if ctx else "") + "from another directory")
         if len(kept) < len(ctx):
