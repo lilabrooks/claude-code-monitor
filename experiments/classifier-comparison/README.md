@@ -41,6 +41,23 @@ The last command is a descriptive historical baseline. The CLI run had different
 
 After Claude's fixes, rerun the input check. Inspect any changed IDs locally for route, ownership, excerpt and project eligibility. Keep the archived pilot as historical evidence. For a deployment comparison, make a new version for the same selected IDs, with corrected inputs and actual configuration. Reblind changed excerpts before opening predictions, keep all eligible rows paired, report tasks that left the inference population separately, and report the denominator. Never substitute a new task for one that became inherited or ineligible. Explicitly check data approval before ever submitting personal-account excerpts to a work account.
 
+## Default heuristic
+
+To score the default heuristic against the same gold labels, scan every session without a date filter and pass the scan's `tasks.json`:
+
+```sh
+python3 -B -m ccmonitor --no-config --classifier heuristic --out "$HEURISTIC_OUT"
+python3 -B experiments/classifier-comparison/compare.py "$EVAL_DIR/paired-blind-v1" heuristic "$HEURISTIC_OUT/tasks.json"
+python3 -B experiments/classifier-comparison/compare.py "$EVAL_DIR/followups-blind-v1" heuristic "$HEURISTIC_OUT/tasks.json"
+python3 -B experiments/classifier-comparison/compare.py "$EVAL_DIR/followups-blind-v1" heuristic "$HEURISTIC_OUT/tasks.json" --exclude F01,F18,F37,F39
+```
+
+The output holds two scores against the reviewer's frozen-policy flags. `frozen_policy` maps the heuristic's class and exported size through each task's frozen policy table, like a model arm; it is the classifier benchmark. Its `scope_match` compares the heuristic's size, which is mostly derived from activity, with the reviewer's request scope. `dashboard_flags` counts the exported verdicts that are exactly `over-provisioned`, which is what the review queue lists after the footprint relax-only rule and the confidence threshold. Do not report `frozen_policy` verdict agreement as dashboard accuracy. `--exclude` drops the listed aliases from both scores; use it for the IDs `check-current-inputs` reports as changed, and report both denominators.
+
+The command refuses a scan it cannot attribute to the heuristic. It rejects duplicate task IDs, gold tasks missing from the scan, inherited parents missing from it (as in a date-filtered export), cycles in `inherited_from` links, inherited links whose recorded parent source does not match the parent row, and any root label outside `heuristic`, `heuristic (offered action)` and `heuristic (action unknown)`. Model answers, `omitted` rows and `classifier failed` fallbacks are refused, as is a size source other than `footprint` or `unknown`. These errors name the packet alias and a fixed reason, never the rejected value, because a model run writes its backend and model identifier into `source`. When a `usage.json` sits beside `tasks.json`, it must hold exactly one `task_fit` finding whose `classifier.classifier` is `heuristic`; a malformed, dangling or unreadable file, a missing or null backend, or any other backend is refused rather than treated as absent, and the error does not print the file. Without one, the output says the backend was not checked: the result then rests on row sources, which the current code marks on every model answer and fallback but which cannot reveal an edited file. The output also includes the SHA-256 of the exact `tasks.json` bytes scored (the file is read once), and the label and size sources for the scored aliases.
+
+The heuristic reads the current transcripts, so a parser change can move its labels without changing the frozen excerpts. Keep `$HEURISTIC_OUT` outside the checkout; its `tasks.json` holds request text.
+
 ## Future matched run
 
 After separate authorization, pin two approved Bedrock model IDs and one account, region and API. Record those settings and the rate card before running. Use the same pinned Haiku ID for both Haiku arms. All arms use the same frozen JSON schema, excerpt bytes, order, batchmates, low effort, 16,000 output-token cap and provider-default sampling. The packet groups by archived project, up to 25 tasks per request. It contains 12 batches. Rotate the order of the three arms by batch. Bypass classifier-answer caches. Record actual input, cache-write, cache-read and output tokens including provider-billed failed attempts. Do not mix a CLI or archived answer into the paired run. If a pinned model does not support the common configuration, revise and freeze the protocol before running any arm.
