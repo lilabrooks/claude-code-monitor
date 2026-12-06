@@ -473,10 +473,12 @@ _OFFER_CONTINUE = re.compile(
     r"^(?:just |go ahead and )?(?P<verb>continue|keep going|carry on|go on|resume|proceed|finish(?: up)?|"
     r"do the rest|do the remaining|handle the rest|(?:move|go) on to the next (?:one|file|step|part|section|item|batch)|"
     r"(?:continue|proceed) (?:to|with) the next (?:one|file|step|part|section|item|batch))\b(?P<rest>.*)$", re.I | re.S)
-_CONTINUE_TAIL = re.compile(r"^(?:\s*(?:with|from|where|through|until|on|to|the|rest|remaining|it|that|this|them|"
-                            r"there|here|same|way|end|left|off|i|we|you|was|were|now|then|files?|ones?|parts?|"
-                            r"steps?|sections?|items?|batch(?:es)?|of|all|review|analysis|pass)\b"
-                            r"|\s*[,.?!;:)-]+)*\s*$", re.I)
+# Check each word once; whitespace and these punctuation marks delimit the tail.
+_TAIL_TOKEN = re.compile(r"[^\s,.?!;:)-]+")
+_CONTINUE_WORD = re.compile(
+    r"with|from|where|through|until|on|to|the|rest|remaining|it|that|this|them|"
+    r"there|here|same|way|end|left|off|i|we|you|was|were|now|then|files?|ones?|parts?|"
+    r"steps?|sections?|items?|batch(?:es)?|of|all|review|analysis|pass", re.I)
 _OFFER_ACTION = re.compile(r"\b(implement|fix|apply|write|add|create|open|push|commit|merge|deploy|run|delete|"
                            r"remove|update|change|rename|build|install|release|publish|file|draft|send|start|"
                            r"refactor|migrate|revert|rebase|squash|tag|ship|set up|configure|rewrite|edit|patch|"
@@ -535,7 +537,7 @@ def _proposal(after: str) -> str:
     if _ALTERNATIVE.search(after):
         return "choice"
     m = _OFFER_CONTINUE.match(after)
-    if m and _CONTINUE_TAIL.match(m.group("rest")):
+    if m and all(_CONTINUE_WORD.fullmatch(word) for word in _TAIL_TOKEN.findall(m.group("rest"))):
         return "continue"
     return "action" if _OFFER_ACTION.search(after) else "unclear"
 

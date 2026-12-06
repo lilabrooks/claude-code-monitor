@@ -1629,6 +1629,19 @@ class OfferReadingTests(AcceptanceRoutingTests):
         self.assertEqual((t["route"], t["class"], t["source"], t["inherited_from"], t["verdict"]),
                          ("accept", "implementation", "claude-cli:haiku", None, "over-provisioned"))
 
+    def test_continuation_tail_uses_whole_words_and_allowed_separators(self):
+        from ccmonitor.classify import read_offer
+
+        for offer, expected in [
+            ("Shall I continue?", "continue"),
+            ("Shall I continue, WITH the remaining steps?", "continue"),
+            ("Shall I continue with the remaining-files?", "continue"),
+            ("Shall I continue with the stepladder?", "unclear"),
+            ("Shall I continue with the files and fix the parser?", "action"),
+        ]:
+            with self.subTest(offer=offer):
+                self.assertEqual(read_offer(offer)[0], expected)
+
 
 class ContextSelectionTests(_CLIHarness, unittest.TestCase):
     """v4 audit fix 3: the previous prompt is the nearest linked human turn, billed or not."""
