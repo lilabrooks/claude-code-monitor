@@ -120,4 +120,6 @@ For a browser check, generate the demo above and run `node tests/dashboard-brows
 
 GitHub Actions runs the Python suite on Linux and Windows, builds a wheel from the source archive, and checks the installed CLI against the synthetic demo totals. Chromium runs on every pull request. Dashboard-related changes and manual CI runs also exercise Firefox and WebKit.
 
+CI also scans Git history for credentials with Gitleaks on the GitHub runner. The scan runs after a push and redacts findings in the logs. Dependabot checks Python dependencies, GitHub Actions, the browser test driver, and the scanner image weekly.
+
 Before pushing, run `python3 scripts/check_release.py` after staging your changes. It checks the Git index against the repository’s ignore rules and the audited orchard fixtures and public price table. An intentional fixture or pricing update requires reviewing the new content and updating its recorded Git blob ID in the script.

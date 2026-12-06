@@ -12,6 +12,9 @@ dist/
 *.json
 !/pricing.json
 !/ccmonitor/assets/pricing.json
+!/.github/ci/package.json
+!/.github/ci/package-lock.json
+/.github/ci/node_modules/
 calls.csv
 dashboard.html
 !/ccmonitor/assets/dashboard.html
