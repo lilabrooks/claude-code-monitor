@@ -84,7 +84,12 @@ class ConfigTests(unittest.TestCase):
         ]
         for args, selected in cases:
             with self.subTest(args=args):
-                self.assertIn(selected, self.scan("--dry-run", *args))
+                preview = self.scan("--dry-run", *args)
+                self.assertIn(selected, preview)
+                self.assertIn("payload tokens", preview)
+                self.assertIn("Actual usage: no requests sent.", preview)
+                basis = "Pro CLI reference" if selected == "claude-cli (haiku)" else "Uncalibrated fallback"
+                self.assertIn(basis, preview)
         self.assertFalse(self.out.exists())
         self.scan("--classifier", "heuristic")
         self.assertEqual(self.report()["findings"][0]["classifier"]["classifier"], "heuristic")

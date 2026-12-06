@@ -124,6 +124,11 @@ def main(argv: list[str] | None = None) -> int:
                   f"~{res.classifier_usage['estimated_output_tokens']:,} output tokens (estimate); "
                   f"{res.cached} already cached; {res.skipped_follow_ups} follow-ups inherit instead; "
                   f"{res.not_sent_over_limit} left for a later run by --classifier-limit.")
+            usage = res.classifier_usage
+            print(f"Input estimate: {usage['estimated_payload_input_tokens']:,} payload tokens "
+                  f"+ {usage['estimated_cli_input_tokens']:,} CLI allowance tokens (uncalibrated).")
+            print(f"Output estimate basis: {res.output_estimate_basis}")
+            print("Actual usage: no requests sent.")
             if a.classifier == "claude-cli":
                 print("Command:", " ".join(backend.command()[:4]), "... (prompt via stdin)")
             return 0
