@@ -1,3 +1,4 @@
+import csv
 import json
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -3051,6 +3052,60 @@ class ResumedCopyAndTimingTests(_CLIHarness, unittest.TestCase):
         owners, unattributed = self._launch_case(6, 9)
         self.assertNotIn("w", owners)
         self.assertEqual(unattributed["w"], "unattributed: prompt id spans a queued prompt")
+
+    def test_later_prompt_cannot_close_a_childless_queue_window(self):
+        # Both completions below agree on every original record, including the later
+        # response under H. The missing record alone determines who owned 30 calls.
+        base = [_h(0, "Review example", "A"), _m(1, "first", "A"),
+                _delivered(_t(2), "Rename file", "Q", "first"),
+                _h(3, "Check the tests", "H", "first"), _m(4, "later", "H")]
+        unresolved = [_m(s, f"orphan-{s}", "gap") for s in range(7, 37)]
+        for parent in (None, "Q", "H"):
+            with self.subTest(parent=parent):
+                bridge = [_ids(_tool_result(_t(6), "x", "ok"), "gap", parent)] if parent else []
+                later = [_h(38, "Review the result", "J", "later"), _m(39, "tail", "another-gap")] if parent else []
+                att = attribute(load(Fixture(base + unresolved + later, extra_main=bridge).root))
+                owners = {c.key[0]: t.uuid for t in att.tasks for c in t.calls}
+                missing = {c.key[0]: why for c, why in att.unattributed}
+                expected = {"first": "A", "later": "H"}
+                if parent:
+                    expected.update({f"orphan-{s}": parent for s in range(7, 37)})
+                if parent == "Q":  # J was entered after the observed upper bound on Q's delivery
+                    expected["tail"] = "J"
+                self.assertEqual(owners, expected)
+                pending = {r["message"]["id"] for r in unresolved} - expected.keys()
+                if parent == "H":
+                    pending.add("tail")
+                self.assertEqual(missing, dict.fromkeys(pending, "unattributed: queued prompt pending"))
+                self.assertEqual(sum(c.usage.context + c.usage.output for t in att.tasks for c in t.calls)
+                                 + sum(c.usage.context + c.usage.output for c, _ in att.unattributed), (33 if parent else 32) * 11)
+
+    def test_disputed_source_mirror_keeps_unlinked_calls_unattributed(self):
+        head = [_h(0, "Inspect the parser", "A"), _m(1, "first", "A"),
+                _delivered(_t(2), "Rename file", "Q", "first", source="H")]
+        red = _h(3, "MARKred change the parser", "H", "first")
+        blue = _h(3, "MARKblue update the test", "H", "first")
+        calls = [_m(4, "second", "H")] + [_m(s, f"orphan-{s}", f"gap-{s}") for s in range(5, 15)]
+        for first, second in ((red, blue), (blue, red)):
+            root = Fixture([*head, first, *calls], extra_main=[second]).root
+            att = attribute(load(root))
+            owners = {c.key[0]: t.uuid for t in att.tasks for c in t.calls}
+            self.assertEqual(owners, {"first": "A", "second": "H"})
+            self.assertEqual({c.key[0]: why for c, why in att.unattributed},
+                             {f"orphan-{s}": "unattributed: queued prompt pending" for s in range(5, 15)})
+            for scope in ((), ("--project", "/work")):
+                with self.subTest(first=first["message"]["content"], scope=scope), tempfile.TemporaryDirectory() as out:
+                    self.requests.clear()
+                    files = self._cli(root, Path(out), *scope)
+                    rows = list(csv.DictReader(files["calls.csv"].splitlines()))
+                    by_id = {task_id(t): t.uuid for t in att.tasks}
+                    calls_by_time = {r["ts"]: by_id.get(r["task_id"], r["task_id"]) for r in rows}
+                    self.assertEqual(calls_by_time, {
+                        **{r["timestamp"].replace("Z", "+00:00"): "" for r in calls[1:]},
+                        _t(1).replace("Z", "+00:00"): "A", _t(4).replace("Z", "+00:00"): "H"})
+                    self.assertEqual(sum(int(r["context"]) + int(r["output"]) for r in rows), 12 * 11)
+                    for marker in ("MARKred", "MARKblue"):
+                        self.assertNotIn(marker, files["tasks.json"] + self._sent())
 
     def test_first_child_arriving_later_changes_ownership_not_identity(self):
         base = [_h(0, "Review toy notes", "A"), _m(1, "ma", "A"),
