@@ -8,6 +8,31 @@ python3 -B -m unittest
 
 To compare token attribution with a saved offline ccusage export, see the [reconciliation script](scripts/reconcile.py). Exports that predate the task-owner column need a fresh scan before dashboard rendering.
 
+## Review changes to model-fit verdicts
+
+In the PR 5 review, the default heuristic changed queue membership for two of 1,461 billed tasks. One moved from `right-sized (low confidence)` at 0.30 to `over-provisioned` at 1.00. The other moved the opposite way, leaving the queue count unchanged. The separate model replay had **zero usable cache hits**, so its effect on verdicts was unmeasured. [Historical comparison](https://github.com/lilabrooks/claude-code-monitor/issues/10)
+
+Use this checklist for PRs that could change attribution, routing or verdicts.
+
+1. Run both revisions on the same frozen transcripts, project, date range and confidence threshold. Use separate output directories. Run the default heuristic explicitly with `--no-config --classifier heuristic`.
+2. Pair billed rows from `tasks.json` by task identity. If a revision changed report IDs, use the session and prompt-record UUID in the local transcripts to verify a match. Count added, removed and unmatchable tasks separately. For each matched task whose verdict changed, record its old and new verdict and confidence. The dashboard flags a row when its verdict is exactly `over-provisioned`.
+3. Report how many tasks **entered** and **left** the queue. Use anonymous aliases for changed tasks in public evidence. Keep prompts, session IDs and local report files private.
+4. For a cached-model comparison, give each revision an identical copy of the saved cache with the same backend, model and settings. Use `--classifier-limit 0` for offline replay. Record the exact and payload hit counts from `usage.json` (`findings[0].classifier.cache_matches`) for each revision. Compare directly answered tasks with usable hits on **both** sides and report that paired count. Report inherited verdict changes separately. If there are no paired hits, mark the direct model effect **unmeasured**.
+
+This synthetic example uses two matched task IDs. Run it with `python3 -B -m doctest CONTRIBUTING.md`.
+
+```pycon
+>>> before = {"A": "right-sized (low confidence)", "B": "over-provisioned"}
+>>> after = {"A": "over-provisioned", "B": "right-sized (low confidence)"}
+>>> def flagged(verdicts):
+...     return {task for task, verdict in verdicts.items() if verdict == "over-provisioned"}
+>>> len(flagged(before)), len(flagged(after))
+(1, 1)
+>>> sorted(flagged(after) - flagged(before)), sorted(flagged(before) - flagged(after))
+(['A'], ['B'])
+
+```
+
 ## Test the dashboard
 
 Generate the [README demo](README.md#try-the-demo) first. With Node.js and npm installed, run these commands on macOS or Linux. The first two commands install the pinned test driver and its matching Chromium browser.
