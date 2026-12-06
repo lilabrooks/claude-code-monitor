@@ -162,6 +162,31 @@ class HeuristicScoreTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unknown alias"):
             Packet(self, good_rows()).report(exclude=["Z9"])
 
+    def test_cli_normalizes_exclusions_before_scoring(self):
+        packet = Packet(self, good_rows())
+        command = [sys.executable, "-B", str(SCRIPT), str(packet.root), "heuristic", str(packet.tasks)]
+
+        def report(*args):
+            result = subprocess.run([*command, *args], capture_output=True, text=True, cwd=ROOT)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)
+
+        expected = report("--exclude", "A2,A4")
+        self.assertEqual(expected["excluded"], ["A2", "A4"])
+        self.assertEqual(expected["frozen_policy"]["tasks"], 2)
+        self.assertEqual(expected["frozen_policy"]["over_queue_true_positive"], 1)
+        self.assertEqual(expected["dashboard_flags"]["false_positive"], 0)
+        self.assertEqual(expected["dashboard_flags"]["false_negative"], 2)
+        for aliases in ("A2, A4", "A4,A2,A2", ", A4 , ,A2,,"):
+            with self.subTest(aliases=aliases):
+                self.assertEqual(report("--exclude", aliases), expected)
+        self.assertEqual(report("--exclude", ",  ,,"), report())
+
+        bad = subprocess.run([*command, "--exclude", "A2, Z9, Z9"], capture_output=True, text=True, cwd=ROOT)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertEqual(bad.stdout, "")
+        self.assertEqual(bad.stderr.splitlines()[-1], "ValueError: Unknown alias to exclude: Z9")
+
     def test_duplicate_task_ids_fail_in_either_order(self):
         a = row("s@1", "architecture", "small", "right-sized")
         b = row("s@1", "chore", "small", "over-provisioned")
