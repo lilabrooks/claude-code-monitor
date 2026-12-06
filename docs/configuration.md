@@ -24,6 +24,24 @@ A scan with `--cost` saves the effective rates in `usage.json`, including negoti
 
 A model missing from the table still contributes to token usage. Its `usd` cells in `calls.csv` are blank. Dollar totals in `usage.json` include only priced calls, and `unpriced_models` lists the affected models and call counts.
 
+## Monthly review
+
+The dashboard compares each month with the previous calendar month. For the month of the scan, it compares through the same UTC day number, capped at the length of the previous month. The last day can be incomplete. A task with calls in both periods counts once in each. A partial scan window or missing price limits the comparison. The review queue gives the evidence behind each proposed trial.
+
+Inspect the exact monthly aggregates locally before requesting a narrative. This example uses February from the synthetic demo.
+
+```sh
+python3 -m ccmonitor dashboard --no-config --from out/demo --preview-month 2026-02
+```
+
+To add an interpretation to the HTML, install the optional Bedrock dependency with `python -m pip install '.[bedrock]'`, configure authorized AWS access, and set `MODEL_ID` to an approved model ID or inference profile. Run the command for the month you want to explain. You can pass `--aws-region REGION` explicitly.
+
+```sh
+python3 -m ccmonitor dashboard --from out/demo --summarize-month 2026-02 --summary-model "$MODEL_ID"
+```
+
+Open **Details → Monthly review** and select that month. The CLI saves the latest narrative for each month beside the reports in `monthly-review-YYYY-MM.json`. Ordinary dashboard builds embed matching saved text offline. Changed evidence or instructions invalidate the old text. Requesting another model or region generates a replacement. The narrative can suggest a trial. Actual savings and task quality require trying it. [Network traffic and data handling](network.md)
+
 ## Set personal defaults
 
 | Platform | Config file |

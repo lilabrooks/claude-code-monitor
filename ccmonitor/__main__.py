@@ -20,6 +20,7 @@ from . import llm_classify
 from .analyze import Analyzer, filter_dataset
 from .classify import fit_report
 from .config import BACKENDS, add_config_options, load_config
+from .context_history import context_threads
 from .parse import DEFAULT_PROJECTS_DIR, load, project_roots
 from .pricing import DEFAULT_PRICING, PriceBook
 
@@ -140,7 +141,9 @@ def main(argv: list[str] | None = None) -> int:
     findings.insert(0, fit)
 
     a.out.mkdir(parents=True, exist_ok=True)
+    call_threads, threads = context_threads(ds)
     report = {
+        "context_threads": threads,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "source": {"projects_dir": str(a.projects_dir), "files": ds.files_read, "bad_lines": ds.bad_lines,
                    "filters": {"since": a.since and a.since.isoformat(), "until": a.until and a.until.isoformat(),
@@ -156,7 +159,7 @@ def main(argv: list[str] | None = None) -> int:
         w = csv.writer(f)
         head = ["ts", "session", "project", "subagent_type", "model_raw", "model", "endpoint", "effort",
                 "input", "cache_write_5m", "cache_write_1h", "cache_read", "output", "thinking", "context", "tools"]
-        w.writerow(head + (["usd"] if a.cost else []) + ["task_id", "is_subagent"])
+        w.writerow(head + (["usd"] if a.cost else []) + ["task_id", "is_subagent", "context_thread", "cache_write_ttl_known"])
         for c in ds.calls:
             row = [c.ts.isoformat(), c.session_id, c.project, c.agent_type or "", c.model.raw,
                    c.model.canonical, c.model.endpoint, c.effort or "", c.usage.input,
@@ -165,7 +168,7 @@ def main(argv: list[str] | None = None) -> int:
             if a.cost:
                 total = an.cost[c.key].get("total")
                 row.append(round(total, 6) if total is not None else "")
-            w.writerow(row + [call_owners.get(c.key, ""), int(c.is_subagent)])
+            w.writerow(row + [call_owners.get(c.key, ""), int(c.is_subagent), call_threads[c.key], int(c.ttl_known)])
 
     t = agg["totals"]
     tk = t["tokens"]
