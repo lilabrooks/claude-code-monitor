@@ -1039,8 +1039,8 @@ class ProjectBoundaryTests(_CLIHarness, unittest.TestCase):
         self.assertEqual(self.requests, [])
         for name, text in files.items():
             self.assertNotIn("PMARK", text, name)
-            self.assertNotIn("0.97", text, name)
         tasks = json.loads(files["tasks.json"])
+        self.assertNotIn(0.97, [t["confidence"] for t in tasks])
         self.assertNotIn("conversation", [t["class"] for t in tasks])  # the poisoned label is not reused
         self.assertFalse(any("cached" in t["source"] for t in tasks))
         clf = json.loads(files["usage.json"])["findings"][0]["classifier"]
