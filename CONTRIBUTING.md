@@ -8,6 +8,12 @@ python3 -B -m unittest
 
 To compare token attribution with a saved offline ccusage export, see the [reconciliation script](scripts/reconcile.py). Exports that predate the task-owner column need a fresh scan before dashboard rendering.
 
+## Connecting another source of Anthropic models
+
+Attribution, task routing, the classifier prompt and schema, verdict policy, and dashboard stay in the monitor. The two built-in classifier backends handle authentication through their clients and translate one batch into a structured reply and usage. To add an access route for your deployment, start with the backends in [llm_classify.py](ccmonitor/llm_classify.py), register the choice in [config.py](ccmonitor/config.py), and select it in the [CLI](ccmonitor/__main__.py).
+
+Keep the connection opt-in and load any extra dependency only when needed. Verify the request and reply mapping with a fake client, including a failed request that stays on the chosen route. Document where excerpts go in [Network traffic and data handling](docs/network.md). The default scan, dry run, and dashboard must still work offline.
+
 ## Review changes to model-fit verdicts
 
 In the PR 5 review, the default heuristic changed queue membership for two of 1,461 billed tasks. One moved from `right-sized (low confidence)` at 0.30 to `over-provisioned` at 1.00. The other moved the opposite way, leaving the queue count unchanged. The separate model replay had **zero usable cache hits**, so its effect on verdicts was unmeasured. [Historical comparison](https://github.com/lilabrooks/claude-code-monitor/issues/10)

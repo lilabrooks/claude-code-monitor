@@ -5,7 +5,7 @@
 [![Python 3.11 or newer](docs/images/python-version.svg)](pyproject.toml)
 [![MIT License](docs/images/license-mit.svg)](LICENSE)
 
-A local CLI that reads Claude Code sessions and builds an HTML dashboard of token usage, cache reads and writes, and estimated cost by task over time.
+A local CLI that reads Claude Code sessions and builds an HTML dashboard of token usage, cache reads and writes, and estimated cost by task over time. The default classifier, review queue, and dashboard run offline without a model account.
 
 ## Why I built this
 
@@ -44,13 +44,13 @@ python3 -m ccmonitor dashboard --from out/local
 
 Open `out/local/dashboard.html`. Use `--projects-dir` for another transcript directory or `--project /absolute/path/to/repo` to select one project. Keep work and personal reports in separate output directories. The HTML embeds request text, including flagged tasks hidden by the current filters.
 
-Optional model classification sends excerpts to Amazon Bedrock or to the provider configured in your Claude CLI. To preview a Bedrock run locally, use `python3 -m ccmonitor --classifier bedrock --dry-run --since 30d`. [Configuration and installation](docs/configuration.md) · [Network traffic and data handling](docs/network.md)
+For optional model labels, choose how to reach Claude. Use `--classifier claude-cli` with your configured Claude Code CLI (including an eligible personal subscription), or `--classifier bedrock` for direct AWS access. Preview either with `--dry-run` before sending any excerpts. [Configuration and installation](docs/configuration.md) · [Network traffic and data handling](docs/network.md)
 
 ## Monthly review
 
 In **Details**, open **Monthly review** to see which task types drove spend, how estimated cost per active task changed, and which policy trials have the largest potential savings. The current month compares matching calendar days in UTC. For a full baseline, scan from at least the start of the previous month. Select an opportunity to see its flagged tasks.
 
-From **Summary**, select **Monthly summary and recommendations** to read a saved interpretation or see the commands for generating one with an approved Bedrock model. The dashboard opens the review locally. [Preview the aggregates and generate a narrative](docs/configuration.md#monthly-review)
+From **Summary**, select **Monthly summary and recommendations** to open the local review. Generating optional model commentary currently uses the Bedrock integration. Once saved, you can read it offline. [Preview the aggregates and generate a narrative](docs/configuration.md#monthly-review)
 
 ## Context history
 
@@ -68,7 +68,7 @@ Select a flagged request to see why it was flagged, which model and effort it us
 
 ## Prices and report files
 
-**Dollar estimates use the [bundled local price table](ccmonitor/assets/pricing.json)**, a dated snapshot of Anthropic list prices. To use your own Bedrock rates, pass `--pricing FILE` with `--cost` or set a [personal pricing default](docs/configuration.md#use-your-own-rates). Token counts come from the transcripts. **Total tokens** includes cache reads and both cache-write durations. **Excl. reads** omits cache reads.
+**Dollar estimates use the [bundled local price table](ccmonitor/assets/pricing.json)**, a dated snapshot of Anthropic list prices. To use your own rates, pass `--pricing FILE` with `--cost` or set a [personal pricing default](docs/configuration.md#use-your-own-rates). Token counts come from the transcripts. **Total tokens** includes cache reads and both cache-write durations. **Excl. reads** omits cache reads.
 
 | File | Contents |
 |---|---|

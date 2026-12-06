@@ -59,7 +59,7 @@ python3 -B -m unittest
 
 The ten unscored follow-ups had changed inputs. Only two of eight retries could be scored. Of five scorable tasks whose action was clear to the reviewer but whose scope was unknown, Haiku matched the class on four and returned unknown scope on one; none matched both. A separate check of 11 inherited rows found eight matching classes, six matching scopes, and eight matching verdicts. Those rows describe the router copying a parent’s label.
 
-The samples have different selection rules and should be read separately. They measure agreement with one reviewer on the available excerpts. Performance of the current v5 input path, the revised candidate prompt, and Sonnet on Bedrock remains unmeasured in these comparisons.
+The samples have different selection rules and should be read separately. They measure agreement with one reviewer on the available excerpts. These comparisons give no matched accuracy result for v5 inputs, the revised prompt, or Sonnet. The next comparison holds the access route fixed across all three arms and scores the resulting labels offline.
 
 **Default heuristic against the same frozen labels.** In December 2026, a local heuristic scan of the current transcripts was scored against the frozen gold labels of the two later cohorts: the random pilot and all 42 follow-ups. No new labels were made and no provider was called. Every gold task had a heuristic row; eight follow-ups were inherited from heuristic parents.
 
