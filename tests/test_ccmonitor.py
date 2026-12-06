@@ -2740,6 +2740,43 @@ class OfferStructureTests(unittest.TestCase):
                 self.assertEqual(any(row["prompt"] == "yes" for row in sent), route != "inherit")
                 self.assertEqual(tasks[1]["inherited_from"] is not None, route == "inherit")
 
+    def test_negated_actions_and_competing_question_offers(self):
+        cases = {
+            "I can see the failed test but cannot fix it.": "uncertain",
+            "I can continue. I can answer billing questions.": "uncertain",
+            "I can see the typo and fix it.": "accept",
+            "I can continue. I can answer your question about billing.": "uncertain",
+            "Shall I continue to the next step?": "inherit",
+            "I can see the crash but cannot fix it. I can document the failure.": "accept",
+            "I can see the typo but can't fix it. I can continue.": "inherit",
+            "I can see the typo but I can’t fix it. I can continue.": "inherit",
+            "I can continue. I can answer any more questions.": "inherit",
+            "I can answer any billing questions.": "accept",
+            "I could not fix the tests. I can continue.": "inherit",
+            "I can continue. I can answer no questions.": "inherit",
+            "I can see the failure and cannot fix it but can document it.": "accept",
+            "I can not only fix the tests but document them too.": "accept",
+        }
+        def answer(row):
+            return ({"class": "analysis", "scope": "large", "confidence": 0.9} if row["prompt"] == self.PARENT
+                    else {"class": "chore", "scope": "small", "confidence": 0.9})
+
+        for reply, route in cases.items():
+            with self.subTest(reply=reply):
+                ds = self._ds(reply)
+                sent, (parent, child) = self._classify(ds, answer)
+                self.assertEqual(child["route"], route)
+                inherited = child["inherited_from"]
+                self.assertEqual(inherited and inherited["task"], parent["id"] if route == "inherit" else None)
+                self.assertEqual(child["verdict"], "right-sized" if route == "inherit" else "over-provisioned")
+                self.assertEqual([r["assistant_before"] for r in sent if r["prompt"] == "yes"],
+                                 [] if route == "inherit" else [reply])
+                if route == "uncertain":
+                    first, second = fit_report(ds)["tasks"]
+                    self.assertEqual(second["inherited_from"]["task"], first["id"])
+                    self.assertEqual((second["source"], second["verdict"]),
+                                     ("inherited (uncertain)", "right-sized (low confidence)"))
+
     def test_offer_after_a_long_code_block_survives_clipping(self):
         from ccmonitor.classify import route_task
         f = self.FENCE

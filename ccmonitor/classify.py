@@ -470,7 +470,8 @@ def _continuation_words(prompt: str) -> list[str] | None:
 
 
 _OFFER = re.compile(r"\b(want me to|should i|shall i|do you want me to|would you like me to|would you like|"
-                    r"i can|i could|happy to|ready to|let me know if you want|if you want,? i|say the word|"
+                    r"i (?:can|could)(?!['’]t\b|\s+not\b(?!\s+only\b))|happy to|ready to|let me know if you want|"
+                    r"if you want,? i|say the word|"
                     r"ok(ay)? to|want to)\b", re.I)
 # What an offer proposes is read from the words right after the offer phrase. A continuation
 # phrase counts only there, and only when nothing after it names a new action: "want me to
@@ -491,6 +492,11 @@ _OFFER_ACTION = re.compile(r"\b(implement|fix|apply|write|add|create|open|push|c
                            r"refactor|migrate|revert|rebase|squash|tag|ship|set up|configure|rewrite|edit|patch|"
                            r"generate|scaffold|test|review|audit|investigate|check|design|plan|document)\w*\b", re.I)
 _ALTERNATIVE = re.compile(r"\b(or|either|alternatively|instead)\b(?!\s+(?:not|no)\b)", re.I)
+_DECLINED = re.compile(r"^(?:(?:i|we)\s+)?(?:cannot|(?:can|couldn|won|wouldn|don)['’]t|"
+                       r"(?:(?:can|could|will|would|do)\s+)?not(?!\s+only\b))\b", re.I)
+_SUBJECT_QUESTION = re.compile(r"^answer\s+(?:(?:any|some|the)\s+)?([a-z][\w-]*)\s+questions?\b", re.I)
+_GENERIC_QUESTION_WORDS = {"a", "all", "another", "any", "few", "general", "more", "other", "some", "several",
+                           "additional", "further", "many", "remaining", "unanswered", "no", "zero"}
 _SIGNOFF = re.compile(r"^(let me know|happy to help|hope (this|that) helps|thanks|thank you|cheers|good luck|"
                       r"enjoy|have a)", re.I)
 SIGNOFF_MAX_WORDS = 15
@@ -549,18 +555,24 @@ def _offer_paragraph(text: str) -> tuple[str, bool]:
 
 def _proposal(after: str) -> str:
     """What the words after one offer phrase propose: "continue" | "action" | "choice" | "unclear"."""
+    if re.match(r"see\s+(?:the|a|an|this|that|your)\b", after, re.I):
+        # "The failed test" is what the speaker saw. Only subsequent, affirmative
+        # clauses offer work ("and fix it", but not "but cannot fix it and deploy").
+        clauses = re.split(r"\b(?:and|then|but)\b", after, maxsplit=1, flags=re.I)
+        if len(clauses) == 1:
+            return "unclear"
+        contrasts = re.split(r"\bbut\b", clauses[1], flags=re.I)
+        after = " ".join(c.strip() for c in contrasts if not _DECLINED.match(c.strip()))
     if _ALTERNATIVE.search(after):
         return "choice"
     m = _OFFER_CONTINUE.match(after)
     if m and all(_CONTINUE_WORD.fullmatch(word) for word in _TAIL_TOKEN.findall(m.group("rest"))):
         return "continue"
-    if re.match(r"see\s+(?:the|a|an|this|that|your)\b", after, re.I):
-        # An action word can name what was seen ("the failed test"). Look for work
-        # only in a following clause, as in "I can see the typo and fix it".
-        clauses = re.split(r"\b(?:and|then|but)\b", after, maxsplit=1, flags=re.I)
-        after = clauses[1].strip() if len(clauses) == 2 else ""
     if re.match(r"answer\s+(?:(?:your|the|this|that|these|those|why|how|what|when|where|which|who|whether)\b"
                 r"|(?:a\s+)?questions?\s+(?:about|on|regarding)\s+\w)", after, re.I):
+        return "action"
+    topic = _SUBJECT_QUESTION.match(after)
+    if topic and topic.group(1).lower() not in _GENERIC_QUESTION_WORDS:
         return "action"
     return "action" if _OFFER_ACTION.search(after) else "unclear"
 
