@@ -112,7 +112,7 @@ def main(argv: list[str] | None = None) -> int:
         clf_info = {"classifier": f"{backend.name}:{backend.model}", "requests": res.requests,
                     "tasks_attempted": res.attempted, "tasks_returned": res.sent, "tasks_cached": res.cached, "follow_ups_not_sent": res.skipped_follow_ups,
                     "tasks_not_sent_over_limit": res.not_sent_over_limit,
-                    "cache_scope": res.scope, "cache_rows_ignored_other_version_or_scope": res.cache_rows_ignored,
+                    "cache_matches": dict(res.cache_hits), "cache_scope": res.scope, "cache_rows_ignored_other_version_or_scope": res.cache_rows_ignored,
                     "tasks_failed_fell_back_to_heuristic": res.failed, "classifier_tokens": dict(res.classifier_usage),
                     "models_used": dict(res.models_used),
                     "errors": res.errors[:10]}
@@ -126,15 +126,21 @@ def main(argv: list[str] | None = None) -> int:
                 print("Command:", " ".join(backend.command()[:4]), "... (prompt via stdin)")
             return 0
         overrides = res.overrides
-        if res.errors:
-            print(f"Classifier: {len(res.errors)} request(s) failed, those tasks used the heuristic. "
-                  f"First error: {res.errors[0]}", file=sys.stderr)
+        failed = sum(1 for v in res.status.values() if v == "failed")
+        if failed:
+            print(f"Classifier: {failed} task(s) got no usable answer ({len(res.errors)} request(s) failed); "
+                  "they fall back to the local heuristic and their source says 'classifier failed'."
+                  + (f" First error: {res.errors[0]}" if res.errors else ""), file=sys.stderr)
+        if res.not_sent_over_limit:
+            print(f"Classifier: {res.not_sent_over_limit} task(s) not sent (--classifier-limit) and not cached; "
+                  "they are reported as 'awaiting classification', with no verdict.", file=sys.stderr)
 
     an = Analyzer(ds, prices)
     agg = an.aggregates()
     findings = an.findings()
     call_owners = {}
-    fit = fit_report(ds, a.min_confidence, overrides, call_owners=call_owners)
+    fit = fit_report(ds, a.min_confidence, overrides, call_owners=call_owners,
+                     label_status=res.status if overrides is not None else None)
     tasks = fit.pop("tasks")
     fit["classifier"] = clf_info
     findings.insert(0, fit)

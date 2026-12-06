@@ -126,6 +126,9 @@ class Result:
     skipped_follow_ups: int = 0
     not_sent_over_limit: int = 0  # uncached tasks left for a later run by --classifier-limit
     cache_rows_ignored: int = 0  # cache rows of another prompt version or scope
+    # task_id -> why a selected task has no answer: "not sent: ..." (pending) or "failed" (heuristic fallback)
+    status: dict = field(default_factory=dict)
+    cache_hits: Counter = field(default_factory=Counter)  # exact | payload | ambiguous (asked again)
     scope: str = "all"
     failed: int = 0
     requests: int = 0
@@ -327,7 +330,9 @@ class Cache:
     def __init__(self, path: Path, scope: str = "all"):
         self.path = path
         self.scope = scope
-        self.data: dict[str, dict] = {}
+        self.data: dict[str, dict] = {}  # payload key -> latest row (kept for readers of the old shape)
+        self.by_task: dict[tuple, dict] = {}  # (task_id, payload key) -> that task's own answer
+        self.by_key: dict[str, list] = {}  # payload key -> every row with that payload, any task
         self.ignored = 0  # rows of another version or scope (legacy caches, reused output dirs)
         if path.exists():
             for line in path.read_text().splitlines():
@@ -336,15 +341,34 @@ class Cache:
                     if not isinstance(d, dict) or d.get("v") != PROMPT_VERSION or d.get("scope_id") != scope:
                         self.ignored += isinstance(d, dict)
                         continue  # an older or other-scope answer must not acquire this run's meaning
-                    self.data[d["key"]] = d
+                    self._index(d)
                 except (ValueError, KeyError, TypeError):
                     continue
+
+    def _index(self, r: dict) -> None:
+        self.data[r["key"]] = r
+        self.by_task[(r.get("task_id"), r["key"])] = r
+        self.by_key.setdefault(r["key"], []).append(r)
+
+    def lookup(self, task_id: str, key: str) -> tuple[dict | None, str]:
+        """(answer, how): "exact" (this task's own answer), "payload" (other tasks with an
+        identical payload, all answering alike), "ambiguous" (identical payloads answered
+        differently, so no single answer can be identified), or "miss". Independent of row order.
+        """
+        own = self.by_task.get((task_id, key))
+        if own is not None:
+            return own, "exact"
+        rows = self.by_key.get(key, [])
+        answers = {(r.get("class"), r.get("scope"), r.get("confidence")) for r in rows}
+        if len(answers) == 1:
+            return rows[0], "payload"
+        return None, "ambiguous" if rows else "miss"
 
     def add(self, rows: list[dict]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a") as f:
             for r in rows:
-                self.data[r["key"]] = r
+                self._index(r)
                 f.write(json.dumps(r) + "\n")
 
 
@@ -357,15 +381,24 @@ def run(ds: Dataset, backend, cache_path: Path, batch_size: int = 25, limit: int
     res = Result(skipped_follow_ups=skipped, cache_rows_ignored=cache.ignored, scope=scope)
     todo = []
     for it in items:
-        hit = cache.data.get(it.key)
+        hit, how = cache.lookup(it.task_id, it.key)
         if hit:
             res.cached += 1
-            res.overrides[it.task_id] = {**hit, "source": f"{backend.name}:{hit.get('model', '')} (cached)"}
+            res.cache_hits[how] += 1
+            res.overrides[it.task_id] = {**hit, "source": f"{backend.name}:{hit.get('model', '')} (cached)",
+                                         "cache_match": how}
         else:
+            if how == "ambiguous":
+                res.cache_hits["ambiguous"] += 1
             todo.append(it)
     if limit is not None:
         res.not_sent_over_limit = max(0, len(todo) - max(0, limit))
-        todo = todo[-limit:] if limit > 0 else []  # most recent; 0 means no requests
+        kept = todo[-limit:] if limit > 0 else []  # most recent; 0 means no requests
+        for it in todo[:len(todo) - len(kept)]:
+            amb = cache.lookup(it.task_id, it.key)[1] == "ambiguous"
+            res.status[it.task_id] = ("not sent: cached answers for this payload disagree" if amb
+                                      else "not sent: over --classifier-limit")
+        todo = kept
     batches = [todo[i:i + batch_size] for i in range(0, len(todo), batch_size)]
     if dry_run:
         res.requests = len(batches)
@@ -405,7 +438,10 @@ def run(ds: Dataset, backend, cache_path: Path, batch_size: int = 25, limit: int
                 batch, rows, usage = f.result()
             except Exception as e:  # one bad batch falls back to the heuristic, the rest continue
                 res.errors.append(str(e)[:300])
+                res.status.update((it.task_id, "failed") for it in b)
                 continue
+            answered = {r["task_id"] for r in rows}
+            res.status.update((it.task_id, "failed") for it in batch if it.task_id not in answered)
             cache.add(rows)
             for r in rows:
                 res.overrides[r["task_id"]] = {**r, "source": f"{backend.name}:{backend.model}"}

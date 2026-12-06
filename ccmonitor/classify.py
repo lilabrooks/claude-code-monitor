@@ -159,6 +159,9 @@ def _walk(links: dict, start: str | None) -> tuple[str | None, str | None, str]:
 def _by_prompt_id(prompts: list, pid: str | None) -> tuple[str | None, str]:
     if not pid:
         return None, "unattributed: no launch link"
+    if any(e.detail.get("delivered_into") == pid for e in prompts):
+        # a queued prompt arrived during that turn and later records keep its promptId
+        return None, "unattributed: prompt id spans a queued prompt"
     hits = [e.detail.get("uuid") for e in prompts if e.detail.get("prompt_id") == pid]
     if len(hits) == 1:
         return hits[0], "launch prompt id"
@@ -284,6 +287,11 @@ def attribute(ds: Dataset) -> Attribution:
         i = bisect.bisect_right(ts_list, c.ts) - 1
         if i < 0:
             unattributed.append((c, "unattributed: before the first prompt"))
+            continue
+        if any(e.detail.get("enqueued_at") is not None and e.detail["enqueued_at"] <= c.ts < e.ts
+               for e in prompts_by_session[c.session_id]):
+            # typed but not yet delivered: time alone cannot say which of the two turns this is
+            unattributed.append((c, "unattributed: queued prompt pending"))
             continue
         ts_tasks[i].calls.append(c)
         main_methods["timestamp"] += 1
@@ -431,37 +439,76 @@ def _continuation_words(prompt: str) -> list[str] | None:
 _OFFER = re.compile(r"\b(want me to|should i|shall i|do you want me to|would you like me to|would you like|"
                     r"i can|i could|happy to|ready to|let me know if you want|if you want,? i|say the word|"
                     r"ok(ay)? to|want to)\b", re.I)
-_OFFER_CONTINUE = re.compile(r"\b(continue|keep going|carry on|go on|the rest|remaining|finish|resume|"
-                             r"next (one|file|step|part))\b", re.I)
+# What an offer proposes is read from the words right after the offer phrase. A continuation
+# phrase counts only there, and only when nothing after it names a new action: "want me to
+# continue?" continues; "want me to fix the remaining tests?", "ready to go on top of main" and
+# "should I add the resume rule?" propose something new.
+_OFFER_CONTINUE = re.compile(
+    r"^(?:just |go ahead and )?(?P<verb>continue|keep going|carry on|go on|resume|proceed|finish(?: up)?|"
+    r"do the rest|do the remaining|handle the rest|(?:move|go) on to the next (?:one|file|step|part|section|item|batch)|"
+    r"(?:continue|proceed) (?:to|with) the next (?:one|file|step|part|section|item|batch))\b(?P<rest>.*)$", re.I | re.S)
+_CONTINUE_TAIL = re.compile(r"^(?:\s*(?:with|from|where|through|until|on|to|the|rest|remaining|it|that|this|them|"
+                            r"there|here|same|way|end|left|off|i|we|you|was|were|now|then|files?|ones?|parts?|"
+                            r"steps?|sections?|items?|batch(?:es)?|of|all|other|others?|review|analysis|pass)\b"
+                            r"|\s*[,.?!;:)-]+)*\s*$", re.I)
 _OFFER_ACTION = re.compile(r"\b(implement|fix|apply|write|add|create|open|push|commit|merge|deploy|run|delete|"
                            r"remove|update|change|rename|build|install|release|publish|file|draft|send|start|"
                            r"refactor|migrate|revert|rebase|squash|tag|ship|set up|configure|rewrite|edit|patch|"
                            r"generate|scaffold|test|review|audit|investigate|check|design|plan|document)\w*\b", re.I)
+_ALTERNATIVE = re.compile(r"\b(or|either|alternatively|instead)\b(?!\s+(?:not|no)\b)", re.I)
+_SIGNOFF = re.compile(r"^(let me know|happy to help|hope (this|that) helps|thanks|thank you|cheers|good luck|"
+                      r"enjoy|have a)", re.I)
+SIGNOFF_MAX_WORDS = 15
+
+
+def _offer_paragraph(text: str) -> tuple[str, bool]:
+    """The reply's last paragraph that is not a short sign-off, and whether a sign-off was skipped."""
+    paras = [p.strip() for p in text.strip().split("\n\n") if p.strip()]
+    skipped = False
+    while len(paras) > 1:
+        last = paras[-1]
+        short = len(last.split()) <= SIGNOFF_MAX_WORDS
+        if short and (_SIGNOFF.match(last) or not _OFFER.search(last)) and not last.rstrip().endswith("?"):
+            paras.pop()
+            skipped = True
+        else:
+            break
+    return (paras[-1] if paras else ""), skipped
+
+
+def read_offer_detail(text: str) -> tuple[str, str, bool]:
+    """(kind, clause, a sign-off followed the offer). Kinds as in ``read_offer``."""
+    para, signoff = _offer_paragraph(text)
+    tail = para[-600:]
+    offers = [x.strip() for x in re.split(r"(?<=[.?!])\s+", tail) if _OFFER.search(x)]
+    if not offers:
+        return "none", "", signoff
+    clause = offers[-1]
+    if len(offers) > 1:
+        verbs = [frozenset(v.lower() for v in _OFFER_ACTION.findall(o)) for o in offers]
+        if len({v for v in verbs if v}) > 1:
+            return "choice", " ".join(offers), signoff
+    after = clause[list(_OFFER.finditer(clause))[-1].end():].strip(" ,:")
+    if _ALTERNATIVE.search(after):
+        return "choice", clause, signoff
+    m = _OFFER_CONTINUE.match(after)
+    if m and _CONTINUE_TAIL.match(m.group("rest")):
+        return "continue", clause, signoff
+    if _OFFER_ACTION.search(after):
+        return "action", clause, signoff
+    return "unclear", clause, signoff
 
 
 def read_offer(text: str) -> tuple[str, str]:
     """What the assistant's last reply offered: ("none" | "continue" | "action" | "choice" | "unclear", clause).
 
-    Only the reply's last paragraph is read; an offer earlier in a long reply is not the one a
-    bare "yes" answers.
+    Only the reply's last paragraph is read, after dropping a short trailing sign-off; an
+    offer earlier in a long reply is not the one a bare "yes" answers. The proposal is the
+    text after the offer phrase: a continuation only when it opens with a continuation verb
+    and names nothing new; any alternative ("fix it or leave it") is a choice.
     """
-    tail = text.strip().split("\n\n")[-1][-600:] if text.strip() else ""
-    offers = [s.strip() for s in re.split(r"(?<=[.?!])\s+", tail) if _OFFER.search(s)]
-    if not offers:
-        return "none", ""
-    clause = offers[-1]
-    if len(offers) > 1:
-        verbs = [frozenset(v.lower() for v in _OFFER_ACTION.findall(o)) for o in offers]
-        if len({v for v in verbs if v}) > 1:
-            return "choice", " ".join(offers)
-    if _OFFER_CONTINUE.search(clause):
-        return "continue", clause
-    acts = {m.group(0).lower() for m in _OFFER_ACTION.finditer(clause)}
-    if len(acts) >= 2 and re.search(r"\bor\b", clause, re.I):
-        return "choice", clause
-    if acts:
-        return "action", clause
-    return "unclear", clause
+    kind, clause, _ = read_offer_detail(text)
+    return kind, clause
 
 
 @dataclass
@@ -483,13 +530,15 @@ def route_task(prompt: str, signals: dict, parent_ok: bool, antecedent: str) -> 
     words = _continuation_words(prompt) if "slash_command" not in signals else None
     if words is None:
         return Route("direct", "a request of its own")
-    offer, clause = read_offer(antecedent)
+    offer, clause, signoff = read_offer_detail(antecedent)
     if offer == "action":
         return Route("accept", "accepts the single action the assistant offered", clause)
     if offer == "choice":
         return Route("uncertain", "replies to a choice between actions")
     if not parent_ok:
         return Route("uncertain", "no eligible earlier task in this session")
+    if offer == "continue" and signoff:
+        return Route("uncertain", "an offer to continue, followed by a sign-off")
     if offer == "continue":
         return Route("inherit", "continues work the assistant offered to continue")
     if offer == "none" and any(w in _PURE_CONTINUE for w in words):
@@ -710,12 +759,47 @@ def _token_fields(win: list) -> dict:
         "main_cache_write_tokens": sum(c.usage.cache_write for c in main),
         "token_categories": categories(win),
         # what consumed the charged tokens; config_mix / model / effort describe the whole task
-        "selected_config_mix": _mix(win),
+        "selected_config_mix": _selected_mix(win),
+        "selected_config_basis": ("context + output tokens of the selected calls, main thread and workers "
+                                  "('worker:' entries); shares sum to 1 over both"),
     }
 
 
+def _selected_mix(calls) -> dict:
+    pw: Counter = Counter()
+    for c in calls:
+        pw[("worker: " if c.is_subagent else "", c.model.canonical, c.effort)] += c.usage.context + c.usage.output
+    total = sum(pw.values()) or 1
+    return {f"{w}{m} / {e or 'unset'}": round(v / total, 3) for (w, m, e), v in pw.most_common()}
+
+
+def _label_status(row: dict, label_status: dict | None) -> str:
+    """How the row's class/scope was obtained, in one phrase."""
+    src = row["source"]
+    if src == "omitted":
+        return "omitted: prompt outside --project"
+    if src == "awaiting classification":
+        why = (label_status or {}).get(row["id"], "no answer")
+        return "pending: " + (why.removeprefix("not sent: ") if why != "no answer" else "not classified yet")
+    if src.startswith("inherited"):
+        return "inherited (uncertain)" if "uncertain" in src else "inherited"
+    if "classifier failed" in src:
+        return "heuristic fallback: classifier failed"
+    if src.startswith("heuristic"):
+        return "heuristic: no classifier"
+    if src.endswith("(cached)"):
+        return "classifier answer, cached (" + row.get("signals", {}).get("cache_match", "exact") + " match)"
+    return "classifier answer"
+
+
+def _unknowns(row: dict) -> list:
+    return [k for k, bad in (("class", row["class"] == UNKNOWN_CLASS), ("scope", row["size"] == UNKNOWN_SCOPE),
+                             ("model", not row["model"]), ("effort", row["effort"] in ("unset", "", None)))
+            if bad]
+
+
 def fit_report(ds: Dataset, min_confidence: float = 0.5, overrides: dict | None = None,
-               *, call_owners: dict | None = None) -> dict:
+               *, call_owners: dict | None = None, label_status: dict | None = None) -> dict:
     """Classify every task and judge its model/effort.
 
     ``overrides`` maps task_id -> {"class", "scope", "confidence", "reason", "source"} from a
@@ -782,12 +866,15 @@ def fit_report(ds: Dataset, min_confidence: float = 0.5, overrides: dict | None 
             sig = {**sig, "inherited_from_previous_task": True}
         elif o:
             cls, conf, source = o["class"], float(o.get("confidence", 0.0)), o.get("source", "override")
-            sig = {**sig, "classifier_reason": o.get("reason", "")}
+            sig = {**sig, "classifier_reason": o.get("reason", ""),
+                   **({"cache_match": o["cache_match"]} if o.get("cache_match") else {})}
             size, size_source = _scope_of(o)
-        elif r.kind in ("accept", "uncertain") and classifier_mode:
+        elif classifier_mode and (label_status or {}).get(tid) != "failed":
+            # not sent (--classifier-limit, a cache miss) or no answer yet: pending, never a guess
             cls, conf, source = UNKNOWN_CLASS, 0.0, "awaiting classification"
             size, size_source = UNKNOWN_SCOPE, "awaiting classification"
             verdict_override = "awaiting classification"
+            sig = {**sig, "classifier_answer": (label_status or {}).get(tid, "none")}
         elif r.kind == "accept":
             # heuristic: label the offered action, not the bare "yes"
             cls, conf, _ = classify(Task(t.session_id, t.project, t.ts, r.offer, t.calls))
@@ -798,8 +885,13 @@ def fit_report(ds: Dataset, min_confidence: float = 0.5, overrides: dict | None 
             else:
                 cls, conf, source = UNKNOWN_CLASS, 0.0, "heuristic (action unknown)"
                 size, size_source = UNKNOWN_SCOPE, "unknown"
-        elif classifier_mode:
-            sig = {**sig, "classifier_answer": "missing"}  # source stays "heuristic" for older readers
+        if classifier_mode and (label_status or {}).get(tid) == "failed" and not o:
+            # the request was made and failed or returned no usable answer: the heuristic, labelled as such
+            sig = {**sig, "classifier_answer": "failed"}
+            if source == "heuristic":
+                source = "heuristic (classifier failed)"
+            elif source.startswith("heuristic (") or source.startswith("inherited ("):
+                source = source[:-1] + "; classifier failed)"
         if cls == UNKNOWN_CLASS and not verdict_override:
             verdict_override = "unassessed (action unknown)"
         info[id(pl)] = {"id": tid, "class": cls, "confidence": conf, "size": size, "size_source": size_source,
@@ -822,6 +914,7 @@ def fit_report(ds: Dataset, min_confidence: float = 0.5, overrides: dict | None 
             "verdict": v if conf >= min_confidence or verdict_override else f"{v} (low confidence)",
             "reasons": reasons, "calls": len(win), "task_calls": len(t.calls),
             "config_mix": mix,  # whole-task main-thread token share per model/effort; the verdict uses the largest
+            "config_mix_basis": "context + output tokens of the whole task's main-thread calls",
             **_token_fields(win),
             "signals": sig,
         })
@@ -844,6 +937,9 @@ def fit_report(ds: Dataset, min_confidence: float = 0.5, overrides: dict | None 
                  "agent_runs_by_method counts runs with at least one selected call."),
     }
 
+    for r in rows:
+        r["label_status"] = _label_status(r, label_status)
+        r["unknown"] = _unknowns(r)  # which of class, scope, model and effort are unknown
     confident = [r for r in rows if r["confidence"] >= min_confidence]
     by_cs: dict = defaultdict(Counter)
     tok_by: dict = defaultdict(int)
@@ -852,18 +948,22 @@ def fit_report(ds: Dataset, min_confidence: float = 0.5, overrides: dict | None 
         by_cs[k][r["verdict"]] += 1
         tok_by[(*k, r["verdict"])] += r["uncached_tokens"]
     summary = []
-    for cls in POLICY:
+    for cls in [*POLICY, UNKNOWN_CLASS]:  # a confident "unknown" answer is counted too, never dropped
         for size in [*SIZES, UNKNOWN_SCOPE]:
-            for src in ("request", "footprint"):
+            for src in sorted({k[2] for k in by_cs if k[:2] == (cls, size)}):
                 cnt = by_cs.get((cls, size, src))
                 if not cnt:
                     continue
-                pol = (policy_for(cls, size, relax_only=src == "footprint") if size in SIZES else
-                       ("policy for every size; verdict kept only where they agree",) * 4)
+                if cls == UNKNOWN_CLASS:
+                    applied = "none: class unknown, so model fit is unassessed"
+                elif size in SIZES:
+                    applied = dict(zip(("min_tier", "min_effort", "max_tier", "max_effort"),
+                                       policy_for(cls, size, relax_only=src == "footprint")))
+                else:
+                    applied = "policy for every size; verdict kept only where they agree"
                 summary.append({
                     "class": cls, "size": size, "size_source": src,
-                    "policy_applied": dict(zip(("min_tier", "min_effort", "max_tier", "max_effort"), pol))
-                    if size in SIZES else pol[0],
+                    "policy_applied": applied,
                     "tasks": sum(cnt.values()),
                     "verdicts": dict(cnt),
                     "uncached_tokens_by_verdict": {v: tok_by[(cls, size, src, v)] for v in cnt},
@@ -906,6 +1006,11 @@ def fit_report(ds: Dataset, min_confidence: float = 0.5, overrides: dict | None 
                           "which depend on effort in both directions, so a footprint size only loosens the "
                           "medium policy and never adds a flag."),
             "by_class_and_size": summary,
+            "by_class_and_size_accounting": {
+                "confident_rows": len(confident), "rows_in_groups": sum(g["tasks"] for g in summary),
+                "confident_unknown_class": sum(1 for r in confident if r["class"] == UNKNOWN_CLASS),
+                "label_status": dict(Counter(r["label_status"].split(":")[0] for r in rows)),
+                "note": "every confident row is in exactly one group; unknown-class rows form their own groups"},
             "over_provisioned_top": sorted(over, key=lambda r: -r["uncached_tokens"])[:20],
             "under_provisioned": sorted(under, key=lambda r: -r["uncached_tokens"])[:20],
             "partial_evidence_count": len(partial),

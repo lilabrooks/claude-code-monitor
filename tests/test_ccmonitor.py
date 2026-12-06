@@ -7,7 +7,7 @@ from pathlib import Path
 
 from ccmonitor import llm_classify
 from ccmonitor.analyze import Analyzer, filter_dataset
-from ccmonitor.classify import CATEGORIES, attribute, categories, fit_report, policy_for, verdict
+from ccmonitor.classify import CATEGORIES, attribute, categories, fit_report, policy_for, task_id, verdict
 from ccmonitor.parse import load
 from ccmonitor.pricing import PriceBook, Usage, normalize_model
 
@@ -694,8 +694,13 @@ class LLMClassifyTests(unittest.TestCase):
         res = llm_classify.run(self.ds, be, self.cache)
         self.assertEqual((res.failed, len(res.overrides)), (2, 0))
         self.assertIn("AccessDenied", res.errors[0])
+        self.assertEqual(set(res.status.values()), {"failed"})
+        tasks = fit_report(self.ds, 0.0, res.overrides, label_status=res.status)["tasks"]
+        self.assertEqual(tasks[0]["source"], "heuristic (classifier failed)")
+        self.assertEqual(tasks[0]["signals"]["classifier_answer"], "failed")
+        # the same missing answers without the failure record are pending, not guessed
         tasks = fit_report(self.ds, 0.0, res.overrides)["tasks"]
-        self.assertEqual(tasks[0]["source"], "heuristic")
+        self.assertEqual((tasks[0]["source"], tasks[0]["verdict"]), ("awaiting classification",) * 2)
 
     def test_invalid_class_is_dropped(self):
         be = llm_classify.ClaudeCLIBackend("haiku", runner=self._runner(lambda r: {"class": "poetry", "confidence": 1}))
@@ -1043,6 +1048,7 @@ class ProjectBoundaryTests(_CLIHarness, unittest.TestCase):
         self.assertNotIn(0.97, [t["confidence"] for t in tasks])
         self.assertNotIn("conversation", [t["class"] for t in tasks])  # the poisoned label is not reused
         self.assertFalse(any("cached" in t["source"] for t in tasks))
+        self.assertEqual([(t["class"], t["verdict"]) for t in tasks], [("unknown", "awaiting classification")] * 3)
         clf = json.loads(files["usage.json"])["findings"][0]["classifier"]
         self.assertEqual((clf["tasks_cached"], clf["tasks_not_sent_over_limit"]), (0, 3))
         self.assertGreater(clf["cache_rows_ignored_other_version_or_scope"], 0)
@@ -1206,6 +1212,201 @@ class ScopeBoundaryTests(_CLIHarness, unittest.TestCase):
         self.assertEqual((p2["previous_prompt"], p2["omitted"]), ("", ["previous_prompt"]))
 
 
+def _enqueue(ts, sid="s1"):
+    return {"type": "queue-operation", "operation": "enqueue", "timestamp": ts, "sessionId": sid}
+
+
+def _delivered(ts, text, uuid, parent, cwd=WORK, mode="prompt", origin="human", source=None, sid="s1"):
+    """The attachment Claude Code writes where a queued instruction is delivered; ts is the enqueue time."""
+    att = {"type": "queued_command", "commandMode": mode, "prompt": text, "timestamp": ts,
+           "source_uuid": source or "src-" + uuid}
+    if origin is not None:
+        att["origin"] = {"kind": origin}
+    return {"type": "attachment", "timestamp": ts, "sessionId": sid, "cwd": cwd, "uuid": uuid,
+            "parentUuid": parent, "isSidechain": False, "attachment": att}
+
+
+class QueuedPromptTests(unittest.TestCase):
+    """v4 audit fix 2: a queued instruction owns the calls after its delivery."""
+    O = "claude-opus-5-5"
+
+    def _scenario(self, launches=True, b_cwd=WORK):
+        """A works; B is typed at 10:01:00 and delivered at 10:01:10, mid-turn.
+
+        A's worker (launched before B) finishes after B arrives. After delivery the turn
+        launches B's worker, which launches a nested worker. A's promptId stays on every
+        later record, as in real transcripts.
+        """
+        o = self.O
+        main = [
+            _ids(_user("2026-12-01T10:00:00Z", "Audit the retry logic"), "uA", None, "pA"),
+            _ids(_asst("2026-12-01T10:00:05Z", "mA1", o, inp=1, cw5=100, out=10,
+                       content=_launch("tuA") if launches else None), "aA1", "uA"),
+            _ids(_tool_result("2026-12-01T10:00:30Z", "tuA", "started"), "tA", "aA1", "pA"),
+            _ids(_asst("2026-12-01T10:00:40Z", "mA2", o, inp=2, cr=200, out=20), "aA2", "tA"),
+            _enqueue("2026-12-01T10:01:00Z"),
+            _ids(_tool_result("2026-12-01T10:01:10Z", "x", "ok"), "tA2", "aA2", "pA"),
+            _delivered("2026-12-01T10:01:00Z", "Then merge it once CI passes", "qB", "tA2", cwd=b_cwd),
+            _ids(_asst("2026-12-01T10:01:20Z", "mB1", o, inp=3, cw1=300, out=30,
+                       content=_launch("tuB") if launches else None), "aB1", "qB"),
+            _ids(_asst("2026-12-01T10:01:40Z", "mB2", o, inp=4, cr=400, out=40), "aB2", "aB1"),
+        ]
+        for r in main[7:]:
+            r["cwd"] = b_cwd
+        worker_a = [_ids(_user("2026-12-01T10:00:06Z", "worker A"), "wa0", None, "pA"),
+                    _ids(_asst("2026-12-01T10:01:30Z", "wA", o, inp=5, cr=500, out=50), "wa1", "wa0", "pA")]
+        worker_b = [_ids(_user("2026-12-01T10:01:21Z", "worker B"), "wb0", None, "pA"),
+                    _ids(_asst("2026-12-01T10:01:25Z", "wB", o, inp=6, cr=600, out=60,
+                               content=_launch("tuN") if launches else None), "wb1", "wb0", "pA")]
+        nested = [_ids(_user("2026-12-01T10:01:26Z", "nested"), "n0", None, "pA"),
+                  _ids(_asst("2026-12-01T10:01:35Z", "wN", o, inp=7, cr=700, out=70), "n1", "n0", "pA")]
+        meta = (lambda tu: {"toolUseId": tu}) if launches else (lambda tu: {})
+        return Fixture(main, worker_a, sub_meta=meta("tuA"),
+                       more_subs={"b": (worker_b, meta("tuB")), "n": (nested, meta("tuN"))}).root
+
+    def _owners(self, root):
+        att = attribute(load(root))
+        prompts = {task_id(t): t.prompt.split()[0] for t in att.all_tasks}
+        owner = {c.key[0]: prompts[task_id(t)] for t in att.tasks for c in t.calls}
+        return att, owner
+
+    def test_calls_after_delivery_belong_to_the_queued_prompt(self):
+        att, owner = self._owners(self._scenario())
+        self.assertEqual(owner, {"mA1": "Audit", "mA2": "Audit", "wA": "Audit",
+                                 "mB1": "Then", "mB2": "Then", "wB": "Then", "wN": "Then"})
+        self.assertEqual(att.unattributed, [])
+        b = next(t for t in att.tasks if t.prompt.startswith("Then"))
+        self.assertEqual(b.ts, "2026-12-01T10:01:10+00:00")  # delivery, not enqueue
+        self.assertEqual(categories(b.calls), {"input": 3 + 4 + 6 + 7, "cache_write": 300,
+                                               "cache_read": 400 + 600 + 700, "output": 30 + 40 + 60 + 70})
+        a = next(t for t in att.tasks if t.prompt.startswith("Audit"))
+        self.assertEqual(categories(a.calls), {"input": 1 + 2 + 5, "cache_write": 100,
+                                               "cache_read": 200 + 500, "output": 10 + 20 + 50})
+
+    def test_without_launch_evidence_workers_stay_unattributed(self):
+        att, owner = self._owners(self._scenario(launches=False))
+        self.assertEqual(owner, {"mA1": "Audit", "mA2": "Audit", "mB1": "Then", "mB2": "Then"})
+        self.assertEqual(sorted((c.key[0], why) for c, why in att.unattributed),
+                         [("wA", "unattributed: no launch link"), ("wB", "unattributed: no launch link"),
+                          ("wN", "unattributed: no launch link")])
+
+    def test_prompt_id_fallback_is_refused_when_a_queued_prompt_spans_it(self):
+        # the launch record exists, but its parent chain is broken; it still carries A's promptId,
+        # which every record after B's delivery also carries
+        o = self.O
+        main = [
+            _ids(_user("2026-12-01T10:00:00Z", "Audit the retry logic"), "uA", None, "pA"),
+            _ids(_asst("2026-12-01T10:00:05Z", "mA", o), "aA", "uA"),
+            _ids(_tool_result("2026-12-01T10:01:10Z", "x", "ok"), "tA", "aA", "pA"),
+            _delivered("2026-12-01T10:01:00Z", "Then merge it", "qB", "tA"),
+            _ids(_asst("2026-12-01T10:01:20Z", "mB", o), "aB", "qB"),
+            _ids(_tool_result("2026-12-01T10:01:21Z", "y", "ok"), "tB", "gone", "pA"),
+            _ids(_asst("2026-12-01T10:01:22Z", "mL", o, content=_launch("tuW")), "aL", "tB"),
+        ]
+        worker = [_ids(_user("2026-12-01T10:01:23Z", "w"), "w0"), _ids(_asst("2026-12-01T10:01:30Z", "w", o), "w1", "w0")]
+        att, owner = self._owners(Fixture(main, worker, sub_meta={"toolUseId": "tuW"}).root)
+        self.assertNotIn("w", owner)
+        self.assertIn(("w", "unattributed: prompt id spans a queued prompt"),
+                      [(c.key[0], why) for c, why in att.unattributed])
+        # without the queued prompt, the same promptId is a unique match and is used
+        plain = [r for r in main if r.get("type") != "attachment"]
+        plain[3]["parentUuid"] = "tA"
+        _, owner = self._owners(Fixture(plain, worker, sub_meta={"toolUseId": "tuW"}).root)
+        self.assertEqual(owner["w"], "Audit")
+
+    def test_notifications_and_bookkeeping_are_not_prompts(self):
+        o = self.O
+        main = [
+            _ids(_user("2026-12-01T10:00:00Z", "Audit the retry logic"), "uA"),
+            _ids(_asst("2026-12-01T10:00:05Z", "m1", o), "a1", "uA"),
+            _enqueue("2026-12-01T10:00:06Z"),
+            _delivered("2026-12-01T10:00:06Z", "<task-notification>done</task-notification>", "n1", "a1",
+                       mode="task-notification", origin="task-notification"),
+            _delivered("2026-12-01T10:00:07Z", "<ci-monitor-event>failed</ci-monitor-event>", "n2", "n1",
+                       origin=None),
+            _delivered("2026-12-01T10:00:08Z", "worker finished", "n3", "n2", origin="task-notification"),
+            _ids(_asst("2026-12-01T10:00:09Z", "m2", o), "a2", "n3"),
+        ]
+        ds = load(Fixture(main).root)
+        self.assertEqual([e.detail["text"] for e in ds.events if e.kind == "prompt"], ["Audit the retry logic"])
+        _, owner = self._owners(Fixture(main).root)
+        self.assertEqual(owner, {"m1": "Audit", "m2": "Audit"})
+
+    def test_mirrored_delivery_is_one_prompt(self):
+        o = self.O
+        for mirror in ("source", "child"):
+            with self.subTest(mirror=mirror):
+                main = [
+                    _ids(_user("2026-12-01T10:00:00Z", "Audit the retry logic"), "uA"),
+                    _ids(_asst("2026-12-01T10:00:05Z", "m1", o), "a1", "uA"),
+                    _ids(_user("2026-12-01T10:00:20Z", "Then merge it"), "hB", "a1"),
+                    _delivered("2026-12-01T10:00:10Z", "Then merge it", "qB", "a1",
+                               source="hB" if mirror == "source" else None),
+                    _ids(_asst("2026-12-01T10:00:30Z", "m2", o), "a2", "hB"),
+                ]
+                if mirror == "child":  # the human record sits under the attachment instead
+                    main[2]["parentUuid"], main[3]["parentUuid"] = "qB", "a1"
+                    main[2], main[3] = main[3], main[2]
+                ds = load(Fixture(main).root)
+                prompts = [e for e in ds.events if e.kind == "prompt"]
+                self.assertEqual([(e.detail["text"], e.detail.get("queued", False)) for e in prompts],
+                                 [("Audit the retry logic", False), ("Then merge it", False)])
+                _, owner = self._owners(Fixture(main).root)
+                self.assertEqual(owner, {"m1": "Audit", "m2": "Then"})
+
+    def test_broken_link_between_enqueue_and_delivery_is_ambiguous(self):
+        o = self.O
+        main = [
+            _ids(_user("2026-12-01T10:00:00Z", "Audit the retry logic"), "uA"),
+            _ids(_asst("2026-12-01T10:00:05Z", "m1", o), "a1", "uA"),
+            _ids(_asst("2026-12-01T10:01:05Z", "lost", o, inp=9), "x1", "missing"),  # typed at 10:01, not delivered
+            _ids(_tool_result("2026-12-01T10:01:10Z", "t", "ok"), "t1", "a1"),
+            _delivered("2026-12-01T10:01:00Z", "Then merge it", "qB", "t1"),
+            _ids(_asst("2026-12-01T10:01:20Z", "late", o, inp=8), "x2", "missing2"),  # after delivery: B by time
+        ]
+        att, owner = self._owners(Fixture(main).root)
+        self.assertEqual(owner, {"m1": "Audit", "late": "Then"})
+        self.assertEqual([(c.key[0], why) for c, why in att.unattributed],
+                         [("lost", "unattributed: queued prompt pending")])
+
+    def test_queued_prompt_in_another_project_is_not_charged_or_sent(self):
+        root = self._scenario(b_cwd=PERSONAL)
+        ds = filter_dataset(load(root), None, None, "/work", None)
+        rows = fit_report(ds, 0.0)["tasks"]
+        self.assertEqual([r["prompt"].split()[0] for r in rows if r["prompt"]], ["Audit"])
+        self.assertNotIn("merge", json.dumps(rows))
+        items, _ = llm_classify.select_items(ds, "test")
+        self.assertNotIn("merge", json.dumps([i.payload for i in items]))
+        # B's own calls ran in /personal; its workers ran in /work, so they are charged without B's text
+        omitted = [r for r in rows if r["source"] == "omitted"]
+        self.assertEqual([(r["calls"], r["prompt"], r["signals"]) for r in omitted], [(2, "", {})])
+        self.assertEqual(sum(r["calls"] for r in rows), 5)
+
+    def test_same_millisecond_prompts_keep_their_own_answers(self):
+        o, t0 = self.O, "2026-12-01T09:00:00Z"
+        main = [_ids(_user(t0, "Assess the schedule"), "A", None, "a"),
+                _ids(_user(t0, "Make the stated change"), "B", "A", "b"),
+                _ids(_asst("2026-12-01T09:01:00Z", "mA", o, content=_launch("tuA")), "a1", "A"),
+                _ids(_asst("2026-12-01T09:01:01Z", "mB", o), "b1", "B")]
+        worker = [_ids(_user(t0, "Worker input"), "c0", None, "a"),
+                  _ids(_asst("2026-12-01T09:01:02Z", "wA", o), "c", "c0", "a")]
+        ds = load(Fixture(main, worker, sub_meta={"toolUseId": "tuA"}).root)
+
+        class Fake:
+            name, model = "fake", "none"
+
+            def run(self, msg):
+                rows = json.loads(msg.split("\n\n", 1)[1])
+                cls = {"Assess the schedule": "analysis", "Make the stated change": "implementation"}
+                return {"tasks": [{"id": r["id"], "class": cls[r["prompt"]], "scope": "small",
+                                   "confidence": 1} for r in rows]}, {}
+        res = llm_classify.run(ds, Fake(), Path(tempfile.mkdtemp()) / "c.jsonl")
+        rows = {r["prompt"]: r for r in fit_report(ds, overrides=res.overrides)["tasks"]}
+        self.assertEqual(rows["Assess the schedule"]["class"], "analysis")
+        self.assertEqual(rows["Make the stated change"]["class"], "implementation")
+        self.assertEqual(rows["Assess the schedule"]["calls"], 2)  # its own call and its worker
+
+
 # ---------------- round 3: inherited verdicts under a time window (fix 2) ----------------
 
 def _chain_session():
@@ -1285,9 +1486,10 @@ class WindowInheritanceTests(_CLIHarness, unittest.TestCase):
                          "--classifier-limit", "0")
         self.assertEqual(self.requests, [])
         (w,) = win.values()
-        self.assertEqual(w["inherited_from"]["source"], "heuristic")
-        self.assertEqual(w["inherited_from"]["size_source"], "footprint")
-        self.assertEqual(w["size_source"], "footprint")  # the parent's footprint is not presented as a request
+        # the parent was not sent: it is pending, and so is the continuation; nothing is guessed
+        self.assertEqual(w["inherited_from"]["source"], "awaiting classification")
+        self.assertEqual((w["class"], w["verdict"]), ("unknown", "awaiting classification"))
+        self.assertNotEqual(w["size_source"].split()[0], "request")  # no request scope is presented
         fit = json.loads((self.out / "usage.json").read_text())["findings"][0]
         self.assertEqual(fit["classifier"]["tasks_not_sent_over_limit"], 1)
 
@@ -1352,7 +1554,7 @@ class AcceptanceRoutingTests(unittest.TestCase):
             self.assertEqual((child["class"], child["size_source"]), (cls, size_source), reply)
             if sent_expected:
                 yes = next(r for r in sent if r["prompt"] == "yes")
-                self.assertTrue(reply.endswith(yes["assistant_before"][-20:]), reply)  # the excerpt is the offer
+                self.assertTrue(" ".join(reply.split()).endswith(yes["assistant_before"][-20:]), reply)  # the offer
             if route == "inherit":
                 self.assertEqual(child["inherited_from"]["source"], "claude-cli:haiku")
             if cls == "unknown":
@@ -1385,6 +1587,250 @@ class AcceptanceRoutingTests(unittest.TestCase):
         t = fit_report(ds, 0.5, res.overrides)["tasks"][1]
         self.assertEqual((t["class"], t["source"], t["verdict"]),
                          ("unknown", "awaiting classification", "awaiting classification"))
+
+
+class OfferReadingTests(AcceptanceRoutingTests):
+    """v4 audit fix 3: the same "yes" after offers that differ only in what they propose."""
+    CASES = {
+        "I reviewed 3 of 7 files. Want me to fix the remaining tests?":  # "remaining" is not a continuation
+            ("accept", True, "unknown", "request (unknown)"),
+        "The tokenizer drops escaped quotes. Should I add the resume rule to the config?":
+            ("accept", True, "unknown", "request (unknown)"),
+        "The branch is rebased. I'm ready to go on top of main with the new parser.":
+            ("uncertain", True, "unknown", "request (unknown)"),
+        "The tokenizer drops escaped quotes. Want me to fix it or leave it?":  # the fake reads "fix it"
+            ("uncertain", True, "implementation", "request"),
+        "I reviewed 3 of 7 files. Want me to keep going?\n\nThanks!":  # a sign-off after the offer
+            ("uncertain", True, "unknown", "request (unknown)"),
+        "The tokenizer drops escaped quotes. Want me to fix it?\n\nLet me know if you want anything else.":
+            ("accept", True, "implementation", "request"),
+        "I reviewed 3 of 7 files. Want me to continue with the review?":
+            ("inherit", False, "analysis", "request (inherited)"),
+    }
+
+    def test_payload_carries_the_offer_and_label_provenance(self):
+        ds = self._ds("I reviewed 3 of 7 files. Want me to fix the remaining tests?")
+        sent, tasks = self._classify(ds, lambda r: {"class": "implementation", "scope": "small", "confidence": 0.8}
+                                     if r["prompt"] == "yes" else {"class": "analysis", "scope": "large",
+                                                                   "confidence": 0.9})
+        yes = next(r for r in sent if r["prompt"] == "yes")
+        self.assertEqual({k: yes[k] for k in ("prompt", "previous_prompt", "assistant_before", "omitted")},
+                         {"prompt": "yes", "previous_prompt": self.PARENT,
+                          "assistant_before": "I reviewed 3 of 7 files. Want me to fix the remaining tests?",
+                          "omitted": []})
+        t = tasks[1]
+        self.assertEqual((t["route"], t["class"], t["source"], t["inherited_from"], t["verdict"]),
+                         ("accept", "implementation", "claude-cli:haiku", None, "over-provisioned"))
+
+
+class ContextSelectionTests(_CLIHarness, unittest.TestCase):
+    """v4 audit fix 3: the previous prompt is the nearest linked human turn, billed or not."""
+    O = "claude-opus-5-5"
+
+    def answer(self, r):
+        cls = {"Weigh splitting the worker into two services": ("architecture", "large"),
+               "Actually, first compare the queue libraries": ("research", "medium"),
+               "Rename the config key": ("chore", "small")}.get(r["prompt"])
+        if cls:
+            return {"class": cls[0], "scope": cls[1], "confidence": 0.9, "reason": "x"}
+        return {"class": "unknown", "scope": "unknown", "confidence": 0.2, "reason": "x"}
+
+    def _lines(self):
+        o = self.O
+        return [
+            _ids(_user("2026-12-01T10:00:00Z", "Weigh splitting the worker into two services"), "u1"),
+            _ids(_asst("2026-12-01T10:00:05Z", "a1", o, cw1=1_000, effort="xhigh", content=_say("Plan A.")), "a1", "u1"),
+            # sent while nothing was billed: a zero-call turn
+            _ids(_user("2026-12-01T10:01:00Z", "Actually, first compare the queue libraries"), "u2", "a1"),
+            _ids(_user("2026-12-01T10:01:30Z", "continue"), "u3", "u2"),
+            _ids(_asst("2026-12-01T10:01:35Z", "a3", o, cr=1_000, out=30, effort="xhigh",
+                       content=_say("Compared three.")), "a3", "u3"),
+            _ids(_user("2026-12-01T10:02:00Z", "continue"), "u4", "a3"),
+            _ids(_asst("2026-12-01T10:02:05Z", "a4", o, cr=1_000, out=40, effort="xhigh"), "a4", "u4"),
+        ]
+
+    def test_zero_call_prompt_is_the_parent_and_the_chain_inherits_from_it(self):
+        files = self._cli(Fixture(self._lines()).root, Path(tempfile.mkdtemp()))
+        (batch,) = [json.loads(b.split("\n\n", 1)[1]) for _, b in self.requests]
+        self.assertEqual([r["prompt"] for r in batch],
+                         ["Weigh splitting the worker into two services", "Actually, first compare the queue libraries"])
+        tasks = json.loads(files["tasks.json"])
+        self.assertEqual([t["prompt"] for t in tasks], ["Weigh splitting the worker into two services",
+                                                        "continue", "continue"])
+        zero = next(t["inherited_from"]["task"] for t in tasks[1:2])
+        self.assertEqual(zero, "s1@2026-12-01T10:01:00+00:00")  # the zero-call prompt, not the billed one
+        self.assertEqual([(t["route"], t["class"], t["inherited_from"]["task"]) for t in tasks[1:]],
+                         [("inherit", "research", zero), ("inherit", "research", tasks[1]["id"])])
+
+    def test_one_call_window_keeps_each_inherited_label(self):
+        root = Fixture(self._lines()).root
+        full = {t["id"]: t for t in json.loads(self._cli(root, Path(tempfile.mkdtemp()))["tasks.json"])}
+        for since, until in (("2026-12-01T10:01:31Z", "2026-12-01T10:01:59Z"), ("2026-12-01T10:02:01Z", "2026-12-02")):
+            self.requests = []
+            rows = json.loads(self._cli(root, Path(tempfile.mkdtemp()), "--since", since,
+                                        "--until", until)["tasks.json"])
+            (row,) = rows
+            for k in ("class", "size", "route", "inherited_from", "model", "effort", "verdict"):
+                self.assertEqual(row[k], full[row["id"]][k], (since, k))
+
+    def test_missing_answer_at_limit_zero_stays_pending(self):
+        root = Fixture(self._lines()).root
+        self.no_calls = True
+        files = self._cli(root, Path(tempfile.mkdtemp()), "--classifier-limit", "0")
+        self.assertEqual(self.requests, [])
+        tasks = json.loads(files["tasks.json"])
+        for t in tasks[1:]:  # inherits from a pending parent: pending too, never a confident verdict
+            self.assertEqual((t["class"], t["verdict"]), ("unknown", "awaiting classification"), t["prompt"])
+            self.assertLess(t["confidence"], 0.5)
+
+    def test_unknown_parent_is_uncertain(self):
+        lines = [_ids(_user("2026-12-01T10:00:00Z", "continue"), "u1", "not-in-this-file"),
+                 _ids(_asst("2026-12-01T10:00:05Z", "a1", self.O), "a1", "u1")]
+        (t,) = fit_report(load(Fixture(lines).root), 0.5)["tasks"]
+        self.assertEqual((t["route"], t["context_omitted"]), ("uncertain", ["previous_prompt: context stops at broken link"]))
+        self.assertEqual(t["class"], "unknown")
+
+    def test_retry_without_a_visible_proposal_is_uncertain(self):
+        lines = [_ids(_user("2026-12-01T10:00:00Z", "Rename the config key"), "u1"),
+                 _ids(_asst("2026-12-01T10:00:05Z", "a1", self.O, content=_say("The edit failed.")), "a1", "u1"),
+                 _ids(_user("2026-12-01T10:01:00Z", "try again"), "u2", "a1"),
+                 _ids(_asst("2026-12-01T10:01:05Z", "a2", self.O), "a2", "u2")]
+        t = fit_report(load(Fixture(lines).root), 0.5)["tasks"][1]
+        self.assertEqual(t["route"], "uncertain")
+        self.assertLessEqual(t["confidence"], 0.3)
+
+
+class SelectedUsageAndReplayTests(unittest.TestCase):
+    """v4 audit fix 4: selected usage, group accounting, label status and exact replay."""
+    O, H = "claude-opus-5-5", "claude-haiku-5-5"
+
+    def _task_with_worker(self):
+        main = [_ids(_user("2026-12-01T10:00:00Z", "Review the parser for correctness"), "u1"),
+                _ids(_asst("2026-12-01T10:00:05Z", "m1", self.O, inp=0, cw1=900, out=100, effort="xhigh",
+                           content=_launch("tu")), "a1", "u1"),
+                _ids(_asst("2026-12-01T10:05:00Z", "m2", self.H, inp=0, cr=300, out=100, effort="low"), "a2", "a1")]
+        worker = [_ids(_user("2026-12-01T10:00:06Z", "w"), "w0"),
+                  _ids(_asst("2026-12-01T10:05:10Z", "w1", self.H, inp=0, cr=500, out=100, effort="low"), "w1", "w0")]
+        return load(Fixture(main, worker, sub_meta={"toolUseId": "tu"}).root)
+
+    def test_worker_only_window_shows_the_worker_and_the_whole_task_config(self):
+        full = self._task_with_worker()
+        w = filter_dataset(full, datetime(2026, 12, 1, 10, 5, 5, tzinfo=timezone.utc), None, None, None)
+        (t,) = fit_report(w, 0.0)["tasks"]
+        self.assertEqual((t["calls"], t["task_calls"]), (1, 3))
+        self.assertEqual(t["selected_config_mix"], {"worker: claude-haiku-5-5 / low": 1.0})
+        self.assertEqual((t["model"], t["effort"]), ("claude-opus-5-5", "xhigh"))  # the verdict's config
+        self.assertEqual(t["config_mix"], {"claude-opus-5-5 / xhigh": 0.714, "claude-haiku-5-5 / low": 0.286})
+        self.assertIn("workers", t["selected_config_basis"])
+        self.assertIn("main-thread", t["config_mix_basis"])
+
+    def test_mixed_window_weights_main_and_worker_on_one_denominator(self):
+        full = self._task_with_worker()
+        w = filter_dataset(full, datetime(2026, 12, 1, 10, 4, tzinfo=timezone.utc), None, None, None)
+        (t,) = fit_report(w, 0.0)["tasks"]
+        # m2 = 300 + 100 = 400, w1 = 500 + 100 = 600 tokens
+        self.assertEqual(t["selected_config_mix"],
+                         {"worker: claude-haiku-5-5 / low": 0.6, "claude-haiku-5-5 / low": 0.4})
+        self.assertAlmostEqual(sum(t["selected_config_mix"].values()), 1.0)
+
+    def test_groups_add_back_to_confident_rows_including_unknown_class(self):
+        lines = [_ids(_user("2026-12-01T10:00:00Z", "Rename the config key"), "u1"),
+                 _ids(_asst("2026-12-01T10:00:05Z", "a1", self.O, effort="xhigh"), "a1", "u1"),
+                 _ids(_user("2026-12-01T10:01:00Z", "Look into the flaky build"), "u2", "a1"),
+                 _ids(_asst("2026-12-01T10:01:05Z", "a2", self.O, effort="xhigh"), "a2", "u2"),
+                 _ids(_user("2026-12-01T10:02:00Z", "Weigh splitting the worker"), "u3", "a2"),
+                 _ids(_asst("2026-12-01T10:02:05Z", "a3", self.O), "a3", "u3")]
+        ds = load(Fixture(lines).root)
+        ids = [task_id(t) for t in attribute(ds).tasks]
+        overrides = {ids[0]: {"class": "chore", "scope": "small", "confidence": 0.9},
+                     ids[1]: {"class": "unknown", "scope": "unknown", "confidence": 0.8},  # confident unknown
+                     ids[2]: {"class": "architecture", "scope": "large", "confidence": 0.4}}
+        fit = fit_report(ds, 0.5, overrides)
+        acc = fit["evidence"]["by_class_and_size_accounting"]
+        self.assertEqual((acc["confident_rows"], acc["rows_in_groups"], acc["confident_unknown_class"]), (2, 2, 1))
+        groups = {(g["class"], g["size"]): g["tasks"] for g in fit["evidence"]["by_class_and_size"]}
+        self.assertEqual(groups, {("chore", "small"): 1, ("unknown", "unknown"): 1})
+        rows = {r["prompt"]: r for r in fit["tasks"]}
+        self.assertEqual(rows["Look into the flaky build"]["unknown"], ["class", "scope"])
+        self.assertEqual(rows["Weigh splitting the worker"]["unknown"], [])  # effort "high" by default
+        self.assertEqual({r["label_status"] for r in fit["tasks"]}, {"classifier answer"})
+
+    def _identical(self, extra_third=False):
+        """The same first prompt in separate sessions: identical payloads, separate tasks."""
+        recs = []
+        for i, sid in enumerate(["s1", "s2"] + (["s3"] if extra_third else [])):
+            recs += [_ids(_user(f"2026-12-0{i + 1}T10:00:00Z", "Rename the config key", sid=sid), f"u{sid}"),
+                     _ids(_asst(f"2026-12-0{i + 1}T10:00:05Z", f"a{sid}", self.O, effort="xhigh", sid=sid),
+                          f"a{sid}", f"u{sid}")]
+        return load(Fixture(recs[:2], extra_main=recs[2:]).root)
+
+    def _cache(self, ds, rows):
+        items, _ = llm_classify.select_items(ds, llm_classify.identity(self.Raise()))
+        key = {i.key for i in items}
+        self.assertEqual(len(key), 1)  # one payload key shared by every task
+        (k,) = key
+        path = Path(tempfile.mkdtemp()) / "c.jsonl"
+        path.write_text("".join(json.dumps({"key": k, "task_id": tid, "class": cls, "scope": "small",
+                                            "confidence": conf, "reason": "", "v": llm_classify.PROMPT_VERSION,
+                                            "scope_id": "all", "model": "none"}) + "\n"
+                                for tid, cls, conf in rows))
+        return path
+
+    class Raise:
+        name, model = "fake", "none"
+
+        def run(self, msg):
+            raise AssertionError("classifier invoked during replay")
+
+    def test_identical_payloads_replay_each_tasks_own_answer_in_either_order(self):
+        ds = self._identical()
+        a, b = "s1@2026-12-01T10:00:00+00:00", "s2@2026-12-02T10:00:00+00:00"
+        for order in ([(a, "chore", 0.45), (b, "chore", 0.7)], [(b, "chore", 0.7), (a, "chore", 0.45)]):
+            res = llm_classify.run(ds, self.Raise(), self._cache(ds, order), limit=0)
+            self.assertEqual((res.requests, res.cache_hits["exact"]), (0, 2))
+            rows = {r["id"]: r for r in fit_report(ds, 0.5, res.overrides, label_status=res.status)["tasks"]}
+            self.assertEqual((rows[a]["confidence"], rows[b]["confidence"]), (0.45, 0.7), order)
+            self.assertTrue(rows[a]["verdict"].endswith("(low confidence)"))  # the cutoff follows each answer
+            self.assertFalse(rows[b]["verdict"].endswith("(low confidence)"))
+            self.assertEqual(rows[a]["label_status"], "classifier answer, cached (exact match)")
+
+    def test_payload_hit_is_used_only_when_saved_answers_agree(self):
+        ds = self._identical(extra_third=True)
+        a, b, c = ("s1@2026-12-01T10:00:00+00:00", "s2@2026-12-02T10:00:00+00:00", "s3@2026-12-03T10:00:00+00:00")
+        res = llm_classify.run(ds, self.Raise(), self._cache(ds, [(a, "chore", 0.9), (b, "chore", 0.9)]), limit=0)
+        self.assertEqual(dict(res.cache_hits), {"exact": 2, "payload": 1})
+        row = {r["id"]: r for r in fit_report(ds, 0.5, res.overrides, label_status=res.status)["tasks"]}[c]
+        self.assertEqual((row["class"], row["label_status"]), ("chore", "classifier answer, cached (payload match)"))
+        # the two saved answers disagree: the third task's answer cannot be identified, so it is pending
+        res = llm_classify.run(ds, self.Raise(), self._cache(ds, [(a, "chore", 0.9), (b, "analysis", 0.9)]),
+                               limit=0)
+        self.assertEqual((res.requests, dict(res.cache_hits)), (0, {"exact": 2, "ambiguous": 1}))
+        row = {r["id"]: r for r in fit_report(ds, 0.5, res.overrides, label_status=res.status)["tasks"]}[c]
+        self.assertEqual((row["class"], row["verdict"], row["label_status"]),
+                         ("unknown", "awaiting classification", "pending: cached answers for this payload disagree"))
+
+    def test_failure_and_limit_zero_are_reported_differently(self):
+        import contextlib
+        import io
+        from unittest import mock
+        from ccmonitor.__main__ import main
+        root = Fixture(_switching_session()).root
+        orig = llm_classify.ClaudeCLIBackend
+        runners = {"failed": lambda *a, **k: FakeProc("", 1, "AccessDenied (fake)"),
+                   "limit": lambda *a, **k: (_ for _ in ()).throw(AssertionError("classifier invoked"))}
+        seen = {}
+        for name, runner in runners.items():
+            out, err = Path(tempfile.mkdtemp()), io.StringIO()
+            with mock.patch.object(llm_classify, "ClaudeCLIBackend", lambda *a, **k: orig(*a, runner=runner, **k)), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                self.assertEqual(main(["--no-config", "--projects-dir", str(root), "--out", str(out),
+                                       "--classifier", "claude-cli", "--project", "/work",
+                                       *(["--classifier-limit", "0"] if name == "limit" else [])]), 0)
+            seen[name] = (err.getvalue(), [r["label_status"] for r in json.loads((out / "tasks.json").read_text())])
+        self.assertIn("fall back to the local heuristic", seen["failed"][0])
+        self.assertEqual(set(seen["failed"][1]), {"heuristic fallback: classifier failed"})
+        self.assertIn("awaiting classification", seen["limit"][0])
+        self.assertEqual(set(seen["limit"][1]), {"pending: over --classifier-limit"})
 
 
 # ---------------- round 3: assistant context boundaries (fix 4) ----------------
