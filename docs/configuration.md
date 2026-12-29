@@ -46,25 +46,157 @@ python3 -m ccmonitor dashboard --from out/work
 
 A scan with `--cost` saves the effective rates in `usage.json`, including negotiated prices. The dashboard uses them for both actual and suggested models, even after the original file moves or changes. Pass `--pricing FILE` to the dashboard to reprice that rendering. For exports without saved rates, the dashboard uses your configured table or the bundled table.
 
+A new `report` without `--cost` saves a fingerprint of the effective table. A rebuild that would silently change those rates stops and asks for an explicit `--pricing FILE`. The dashboard identifies the rate source in Settings and warns about unsaved local rates. Generated commands run with `--no-config`. Replace `PRICE_FILE` when shown. Leave `--expect-pricing` intact to verify a matching rate table.
+
+The bundled regional multiplier applies to identifiable Claude 4.5 and later regional profiles outside GovCloud. Older regional profiles, unsupported versions and GovCloud profiles need an explicit regional rate. A saved or custom `endpoint_multiplier.regional` takes precedence. Explicit fast-mode calls are excluded from price estimates because the monitor has no provider-specific fast rate. Calls without a speed marker use standard rates.
+
+Keep `usage.json`, `tasks.json` and `calls.csv` from the same scan. The dashboard compares the exact task file with the checksum in `usage.json` before rendering, previewing or contacting Bedrock. Older reports without this checksum show an unverified warning.
+
 A model missing from the table still contributes to token usage. Its `usd` cells in `calls.csv` are blank. Dollar totals in `usage.json` include only priced calls, and `unpriced_models` lists the affected models and call counts.
+
+### Partial estimates
+
+The dashboard lists missing model IDs and excluded call counts for the current selection. A **Partial** label means the amount covers only calls with known prices. Token and activity counts include every call in the selection.
+
+- **Estimated cost** includes each priced call, even if other calls in the same task or on the same day have no price.
+- **Potential savings** and the percentage use a common set of calls. Each needs a recorded price and prices for all applicable policy options. A missing proposal rate excludes the call from savings only. The warning counts a call with no recorded price once, even if its proposal price is also missing. Unchanged calls, including workers, contribute their known cost to the baseline and zero savings.
+- **Unavailable** means no calls can be priced for that estimate. A published zero rate counts as a price. If every flagged main call lacks a comparison, savings stay unavailable even when other costs are known.
+
+For example, if $80 of a $100 priced total can be compared and its trial costs $60, the dashboard shows $20 in potential savings, or 25% of the $80 matched cost. Cost changes between periods require complete pricing. A daily or session alert can still fire when the priced calls alone meet the limit. Only fully priced sessions enter the high-cost comparison.
+
+To fill a gap, add the model to a local price table and rebuild with `ccmonitor dashboard --from out/work --pricing PATH`. This overrides the saved rates for the new HTML. The model list in the warning stays local when you request optional monthly commentary.
+
+## Dashboard settings
+
+The six main sections share the project selection and report period, with a separate calendar selector in Monthly review. **Overview** keeps your selected dates. **Back to overview** restores the dates and scroll position from when you opened another section and keeps the current project selection. **What stands out** ranks observed activity by estimated cost, or by tokens in usage modes and when prices are missing. The same calls can appear in several findings. Use each link to check the underlying evidence. If the largest attributable task falls outside the top three, a separate link opens it. Overview also links to triggered limits and limits that missing rates make uncertain.
+
+**Settings** lets you select a default review queue and narrow existing flags with a minimum class confidence. The policy table displays standard tier and effort ceilings by task type and scope. Scan verdicts and original estimates stay intact. To change the threshold used for classification, run a fresh scan with the desired `--min-confidence` value. The dashboard reports the scan threshold when the export contains it.
+
+Under **Pricing and privacy**, enter your report directory, optional price table and available models. Choose which excerpts and project names to include, then copy the generated command into a POSIX shell. It reads existing report files and writes `configured.html` alongside them. The browser does not run the command. Existing HTML keeps its embedded data, so check which file you are sharing.
+
+**Project directory names** is on by default. Tasks and Trends show short directory, repository and worktree names when available. Duplicate labels use additional components or numbers. Numbers follow the order projects first appear in the report and stay fixed as you filter. A missing name falls back to a number. Clear the checkbox or use `--hide-project-names` with `report` or `dashboard` to use numbered labels throughout. A scan made with `report --hide-project-names` keeps numbered labels when rebuilt. Pass `dashboard --include-project-names` to show names again. Request excerpts for unflagged tasks still require `--include-requests`.
+
+## Reporting modes and trends
+
+Use the **Reporting mode** selector or pass `--mode` to `report` or `dashboard`. A command-line choice sets the initial view. Otherwise the dashboard uses the last choice saved in this browser for the report collection, with API cost as the default. Changing modes does not change pricing, classifier settings or which calls were recorded.
+
+| Mode | Main measures |
+|---|---|
+| `api` | Estimated cost, fixed-usage policy savings and token volume |
+| `subscription` | Total tokens, calls, tokens per active task and largest tasks. Cost details are hypothetical for subscription users. There is no allowance estimate. |
+| `bedrock` | Total estimated cost across all calls and subtotals for identifiable regional and global profiles. Unlabeled calls remain in the total. Use `--pricing` for effective rates and endpoint multipliers. |
+| `task` | Tokens per active task and per task explicitly marked complete in **Compare & review**. Remove a mark with **Undo task completion**. |
+
+### Repository, worktree and directory views
+
+During a full scan the monitor asks local Git for the checkout root and common Git directory of each distinct recorded working directory that still exists. A missing Git executable or failed lookup leaves that directory unverified. A rebuild uses the scan’s saved evidence. Older exports without this evidence continue to work at directory level. Run a fresh scan to populate the repository view.
+
+| Group by | What belongs together |
+|---|---|
+| **Repository** (default) | All checkouts sharing one local Git common directory, plus your explicit assignments. Separate clones and nested repositories stay distinct. |
+| **Worktree** | Each checkout and its own directories. A linked worktree has its own row. Manual assignments cannot establish worktree membership. |
+| **Directory** | Each distinct recorded working directory. Labels show the repository, linked checkout where applicable, and a short distinguishing suffix. |
+
+Choose **Group by** in the picker or Trends. The browser remembers the view for this collection. Expand a group using the arrow beside its name. Checking a group selects its member directories. A partly checked group reflects an exact subset. Switching views keeps that subset, and a shared task counts once within each combined selection. The CLI `--project` option continues to match a directory and its descendants.
+
+Use **Projects → Show** to narrow the directory list. **All statuses** is the default.
+
+- **Git verified** means Git identified a repository at scan time.
+- **Unverified** means Git ownership could not be confirmed. Older reports without repository information also use this label.
+- **Historical** means the folder was unavailable at scan time. A recorded parent can help identify it. The folder may still have recent calls.
+- **Unmapped** includes historical and unverified directories without an active manual assignment. **Manually mapped** shows directories with an active assignment. A mapped directory keeps its original scan status.
+
+In **Settings → Project mappings**, choose the directory and an existing Git repository, another folder or a new custom label. Multiple assignments can share the same target. Remove a mapping to undo it. If a target disappears, the directory stays separate. Verified Git ownership on a later scan takes precedence. Mappings affect Repository view and leave the selected calls and review identities intact.
+
+With a date range selected, check **Calls in this period** (labeled with your chosen dates) to show only directories with calls in that UTC window. The monthly review uses its own calendar month. The list checks the full scan, including worker calls and projects outside your current selection. The checkbox disappears for **All dates**.
+
+Search by displayed name, numbered label or status. Search ignores case. Combine search with **Show** and activity to narrow the list. A count such as **2/7** beside a group means two of its seven directories match. Checking that group affects just those two. Press Enter in search to toggle the first result or use **Add matches** to add all results. These actions update the dashboard immediately.
+
+Changing list filters keeps your selections and reports how many selected directories are hidden. **Reset filters** restores the full list. **Done** or Escape closes the picker. Remove a project with **×**, or use **Clear selection** or **Show all projects** to return to the full report for the same dates.
+
+Under **Saved groups**, name the checked projects and choose **Save selection**. To reuse the group, select it and choose **Apply**. The date range stays the same. If projects are missing, the dashboard shows how many before you decide whether to apply the available subset. If none remain, **Apply** is disabled. The saved membership stays intact.
+
+Saved groups store the exact checked directories, including when a repository gains new folders later. Groups use directory identifiers scoped to the review collection, so changes to project numbers or duplicate names do not change membership. The browser stores the group name you enter and opaque identifiers. Use the same browser and dashboard location to reopen them. Review backups exclude groups. If browser storage is blocked, changes last only until the tab closes or reloads.
+
+The dashboard groups calls by their recorded directory, including worker and unattributed calls. Usage, costs, price warnings and policy savings use only matching calls. Task classifications and saved decisions still apply to the whole request. A worker's cost stays fixed in a policy trial, so a project containing only that task's workers gets no savings from changing the main model.
+
+In **Trends → Projects & days**, compare costs, potential savings and usage for each selected project. A shared task may have several possible model changes. The dashboard applies each candidate to all its selected calls before calculating the savings range. The combined range can therefore differ from the sum of the individual ranges.
+
+Select a project name in the table to focus the dashboard on that project. Select its name again to see all projects. Model mix counts calls. Cache cost includes reads and both write durations. A session or day opens **All tasks** with matching filters. Filtering changes the view only. The HTML and review backups still contain data from the full report and review collection.
+
+An active task has at least one attributed call in that group. Unattributed calls contribute to total cost and usage and stay outside per-task averages. A completed task counts only when every call in the task is present in the scan and the selected group. A task spanning two projects or UTC months can count as active in both, and counts once in the overall active total. The aggregate export uses the same active-task definition.
+
+Shortcuts end on the UTC scan date. Use the date and **1 day**, **7 days** or **30 days** controls to compare any historical window with the preceding window of the same length. A window ending on the scan day compares through the same time on both final days. Partial scan coverage, empty windows, missing prices or zero baselines can prevent a percentage comparison. Daily bars show active days. The report only knows about available transcripts.
+
+Under **Settings → Local spending alerts**, enter daily or session limits in USD. The dashboard flags estimates at or above the chosen amount for the selected projects combined over the chosen dates. Clear a field to disable that limit. Separate high-cost flags identify sessions above twice the median estimated session cost when at least three sessions have prices and the median is positive. These flags are prompts for investigation. Session length and task complexity vary.
+
+## Model comparisons and personal reviews
+
+**Compare & review** offers every model in the effective price table by default. To limit the alternatives, repeat `--available-model` with the exact model IDs you can use. The list controls the interactive comparison. The policy trial still uses its own tier ceilings and examples. The dashboard does not query a provider for model access or supported effort levels.
+
+```sh
+python3 -m ccmonitor dashboard --from out/work --pricing ~/private/model-rates.json \
+  --available-model claude-opus-5-5 --available-model claude-sonnet-5-5
+```
+
+The fixed-usage table reprices each selected main-thread call with a known recorded rate on its original endpoint using its context size, cache buckets and output tokens. Choosing a single model applies it to every such call, including calls already below a policy ceiling. **Keep recorded models** preserves the original mix. A missing rate for a selected alternative makes that scenario unavailable.
+
+The scenario adds the selected percentage of the main-thread estimate and keeps worker cost fixed. The break-even percentage is the recorded main-thread cost divided by the alternative main-thread cost, minus one, expressed as a percentage. This assumes more calls in the same proportions. Longer individual calls could cross a pricing threshold, and actual cache behavior can change.
+
+**My reviews** filters by the original task’s call dates. **Record outcome** lists strictly later requests with calls in the selected projects, with the same type first. Each original task can have one editable outcome. The outcome keeps the plan saved at the time, even if you change the decision later. The comparison uses both tasks’ calls in the selected projects across all dates, including workers, at the current report rates.
+
+Use **Linked follow-up work → Add request** to include each corrective request made after the attempt. The combined estimate counts each call once within that attempt. Missing rates or tasks outside the selection can make the total partial or unavailable. Retry and correction counts alone cannot identify the cost of unlinked work. Shared links are marked because the same request can appear in several comparisons.
+
+**Trends → Trial outcomes** counts each pair separately. The three measures answer different questions.
+
+- **Acceptable, cheaper and no follow-up** counts successes among verified trials. Both tasks must be whole, fully priced and include main calls. The saved plan must change the model for at least one baseline main call. Every later main call must match the planned model and effort. Keeping recorded effort requires a single known baseline effort. Success requires lower cost, explicit acceptance, zero retries and corrections, no linked follow-ups and an explicit **No** to escalation. Unknown answers stay in the denominator. A dash means no verified trials.
+- **Marked acceptable** counts your affirmative answers across all displayed pairs.
+- **Lower estimated cost** compares whole, fully priced pairs with main calls, regardless of the plan or result. It excludes subsequent follow-up costs. Task complexity can vary, so a difference alone cannot establish the effect of a model change.
+
+### Saving and recovering reviews
+
+For persistence, rebuild at the same HTML path and open it in the same browser profile. File storage varies by browser. A fresh scan matches reviews by prompt record within the same resolved transcript directory, project root and entrypoint filter. Equivalent CLI project selectors share a collection. All-project scans remain separate. Changing dashboard filters, dates or task numbers leaves the collection unchanged. Older exports and records without prompt IDs can lose a match when identifiers change.
+
+**Export reviews** downloads a private version 2 JSON backup of all valid reviews in the collection, including tasks outside the current scan. **Import reviews** accepts versions 1 and 2, restores missing records and keeps existing decisions and outcomes. Version 1 outcomes start without linked follow-ups. If browser storage is unavailable or unreadable, export before closing or reloading the tab.
+
+An older project selector could have referred to a different directory. Check the matching tasks in the preview before choosing **Merge into this collection**. A confirmed merge from previous browser storage also copies display preferences if the current collection has none. Reload to apply them. The previous collection stays intact.
+
+If a record fails validation, **My reviews** shows its row number and reason. The first valid review for each key is kept. Before replacing damaged browser data, the dashboard saves a separate local copy of the original. **Download private original** includes skipped records and any unrecognized fields. Handle it as sensitive data. For imported files, retain the source file. Its original download is available only in the current tab.
+
+## Efficiency diagnostics
+
+Project filters use each compaction, error or large tool result’s own recorded directory, even when a thread spans several projects. A note counts events omitted because their project is unknown, including events in older exports without project identifiers. Choose **Show all projects** to include those events and events from directories without model calls. Checking every project leaves the filter active.
+
+Use **Efficiency → Diagnostics** to inspect the selected UTC dates across every task type and label source. The cost breakdown uses each priced call’s endpoint, model and context size. If a price is missing, the warning lists excluded calls. Unknown cache-write durations appear separately in diagnostics. For prices and the exported token buckets, the scanner assigns unallocated tokens to the 5-minute bucket. In `calls.csv`, `cache_write_unknown` is a subset of `cache_write_5m`. A response gap can suggest possible overlap but cannot establish expiry or recoverable cost.
+
+- **Large writes.** A call with at least 20,000 write tokens is a possible rebuild if it has a previous call and reads fewer tokens than it writes. The upper bound is the smaller of its writes and the preceding call’s combined cache reads and writes. The preceding call can be outside the date selection. A model switch can coincide with a write without causing it.
+- **Context.** Growth compares the first observed prompt with the peak in each selected thread. Startup counts only main threads whose first recorded call is in the selection. The CLI estimates a baseline by capping each prompt at the first prompt’s size, including the first call. Recorded compactions show before and after counts when available.
+- **Tool results.** The scan records result sizes of at least 10,000 estimated tokens. The dashboard multiplies each size by later calls on that thread in the selected period through the next compaction. This assumes the result stayed in context. A link to the next call identifies where to look, without assigning the result to that call’s task.
+- **Reliability.** API error timestamps belong to threads. A response stopped at `max_tokens` belongs to its call. Neither event proves a retry or a failed task.
+
+The new diagnostic columns and timestamps require a fresh scan. Older reports with call ownership still support task exploration and cost breakdowns. Reports without thread references cannot jump to context history.
 
 ## Monthly review
 
+With a project filter active, the local monthly explanation and comparisons cover the selected projects together. Choose **Show all projects** to see saved Bedrock commentary and commands for the full report.
+
 The dashboard compares each month with the previous calendar month. For the month of the scan, it compares through the same UTC day number, capped at the length of the previous month. The last day can be incomplete. A task with calls in both periods counts once in each. A partial scan window or missing price limits the comparison. The review queue gives the evidence behind each proposed trial.
 
-Inspect the exact monthly aggregates locally before requesting a narrative. This example uses February from the synthetic demo.
+The header switches to **Review month (UTC)** here. Changing it leaves your earlier date selection intact. Pending trials use the same confidence and decision filters as the linked queue. The monthly totals and optional commentary use the original scan flags. A worker-only month retains its costs and contributes no main-model trial.
+
+Inspect the exact monthly aggregates locally before requesting a narrative. The dashboard’s commands check both the rate table and the monthly figures with `--expect-pricing` and `--expect-month`. If either check fails, verify the report directory and rate file and generate a fresh preview. The summary command keeps the dashboard’s privacy and comparison options and writes a separate monthly HTML file. This example uses February from the synthetic demo.
 
 ```sh
 python3 -m ccmonitor dashboard --no-config --from out/demo --preview-month 2026-02
 ```
 
-Monthly review and its preview work offline. Generating new model commentary currently uses direct Bedrock even when classification uses the Claude CLI. To add commentary to the HTML, install the optional Bedrock dependency with `python -m pip install '.[bedrock]'`, configure authorized AWS access, and set `MODEL_ID` to an approved model ID or inference profile. Run the command for the month you want to explain. You can pass `--aws-region REGION` explicitly.
+The monthly explanation uses local aggregates, including the largest task-type change when coverage permits. It works offline even when the report has no saved model commentary. Generating new model commentary currently uses direct Bedrock even when classification uses the Claude CLI. To add commentary to the HTML, install the optional Bedrock dependency with `python -m pip install '.[bedrock]'`, configure authorized AWS access, and set `MODEL_ID` to an approved model ID or inference profile. Run the command for the month you want to explain. You can pass `--aws-region REGION` explicitly.
 
 ```sh
-python3 -m ccmonitor dashboard --from out/demo --summarize-month 2026-02 --summary-model "$MODEL_ID"
+python3 -m ccmonitor dashboard --no-config --from out/demo --output out/demo/monthly-2026-02.html --summarize-month 2026-02 --summary-model "$MODEL_ID"
 ```
 
-Open **Details → Monthly review** and select that month. The CLI saves the latest narrative for each month beside the reports in `monthly-review-YYYY-MM.json`. Ordinary dashboard builds embed matching saved text offline. Changed evidence or instructions invalidate the old text. Requesting another model or region generates a replacement. The narrative can suggest a trial. Actual savings and task quality require trying it. [Network traffic and data handling](network.md)
+Open **Trends → Monthly review** and select that month. The CLI saves the latest narrative for each month beside the reports in `monthly-review-YYYY-MM.json`. Ordinary dashboard builds embed matching saved text offline. Changed evidence or instructions invalidate the old text. Requesting another model or region generates a replacement. The narrative can suggest a trial. Actual savings and task quality require trying it. [Network traffic and data handling](network.md)
 
 ## Set personal defaults
 
