@@ -10,7 +10,7 @@ include examples/demo/projects/orchard/demo/subagents/agent-weather.jsonl
 include examples/demo/projects/orchard/demo/subagents/agent-weather.meta.json
 include scripts/reconcile.py
 include scripts/check_release.py
-include tests/__init__.py tests/dashboard-browsers.cjs
+include tests/__init__.py tests/dashboard-browsers.cjs tests/dashboard-appearance.cjs tests/dashboard-datasets.cjs
 include tests/dashboard-repositories.cjs tests/dashboard-projects.cjs tests/dashboard-reviews.cjs tests/dashboard-scope.cjs
 include experiments/classifier-comparison/README.md
 include experiments/classifier-comparison/candidate.txt

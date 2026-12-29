@@ -17,6 +17,7 @@ from . import context_history, repositories
 from .analyze import BIG_RESULT_TOKENS, CHARS_PER_TOKEN, REBUILD_MIN_TOKENS
 from .classify import EFFORTS, POLICY, SIZES, TIERS, TIER_EXAMPLE, policy_for, tier_of
 from .config import add_config_options, load_config
+from .effort import effort_history
 from .monthly import TOKEN_COLUMNS, monthly_reviews
 from .monthly_narrative import add_narratives
 from .pricing import DEFAULT_PRICING, ModelId, PriceBook, Usage
@@ -108,14 +109,13 @@ def _components(parts):
     return values
 
 
-def _price_call(task, day, model, actual, worker, trials, quote):
+def _price_call(task, day, model, actual, worker, targets, quote):
     """Keep all known spend, but compare every policy option on the same calls."""
-    prices = task["pricesByDay"].setdefault(day, [None] * (1 + len(trials)))
-    if trials and not worker:
+    prices = task["pricesByDay"].setdefault(day, [None] * (1 + len(targets)))
+    if targets and not worker:
         task["mainByDay"][day] += 1
     if actual is not None:
         prices[0] = (prices[0] or 0) + actual
-        targets = [model if worker else _capped_model(model, ceiling) for *_, ceiling in trials]
         amounts = [quote(target) for target in targets]
         if None not in amounts:
             for i, value in enumerate(amounts, 1):
@@ -132,7 +132,7 @@ def _price_call(task, day, model, actual, worker, trials, quote):
         gap["policy"].update({m for m, value in zip(targets, amounts) if value is None})
         gap["unmatched"] += 1
         gap["excludedCost"] += actual
-    if trials and not worker:
+    if targets and not worker:
         gap["excludedMain"] += 1
 
 
@@ -202,6 +202,7 @@ def snapshot(report_dir, book, *, report=None, threads=None, inspection=None, in
     tasks = {}
     trials = {}
     projects, sessions = {}, {}
+    main_calls = defaultdict(list)
     buckets = defaultdict(dict)
     review_keys = set()
     for n, row in enumerate(rows, 1):
@@ -256,17 +257,24 @@ def snapshot(report_dir, book, *, report=None, threads=None, inspection=None, in
             actual = _cost(parts)
             recorded = model if actual is not None else book.unpriced_label(mid, speed=speed)
             worker = call["is_subagent"] == "1"
+            policy_models = [model if worker else _capped_model(model, ceiling) for *_, ceiling in trials[tid]]
+            # The task's trial labels describe its dominant model. Preserve the exact
+            # targets used for other main models when a task spans several models.
+            if policy_models and not worker and model != task["m"]:
+                task.setdefault("modelTrials", {})[model] = policy_models
+
+            quotes = {model: parts}
 
             def quote(target):
-                if target == model:
-                    return actual
-                return _cost(book.cost(ModelId(mid.raw, target, endpoint), usage, speed=speed))
+                if target not in quotes:
+                    quotes[target] = book.cost(ModelId(mid.raw, target, endpoint), usage, speed=speed)
+                return _cost(quotes[target])
 
             for bucket in targets:
                 daily = bucket["days"].setdefault(day, [0] * 6)
                 for i, value in enumerate([1, *values]):
                     daily[i] += value
-                _price_call(bucket, day, recorded, actual, worker, trials[tid], quote)
+                _price_call(bucket, day, recorded, actual, worker, policy_models, quote)
             # Price before aggregating so thresholds, endpoints and cache durations
             # match recorded costs. Interactive alternatives use priced main calls only.
             if models and tid and not worker and actual is not None:
@@ -280,6 +288,10 @@ def snapshot(report_dir, book, *, report=None, threads=None, inspection=None, in
                 event = context_history.call_event(call, timestamp, task["n"], usage)
                 projects.setdefault(project, []).append(event)
                 event.update(parts=_components(parts), cost=actual)
+                if inspection is not None and tid and not worker:
+                    target = quotes.get(task.get("suggested"))
+                    output_price = None if target is None else round(target["output"] * 1_000_000_000)
+                    main_calls[tid].append((event, output_price))
                 if speed == "fast":
                     event["speed"] = speed
                 if recorded != model:
@@ -298,6 +310,7 @@ def snapshot(report_dir, book, *, report=None, threads=None, inspection=None, in
     labels = _label_projects(projects, inspection is None or inspection["projectNames"])
     if inspection is not None:
         inspection["projects"] = _project_views(tasks, labels, buckets, inspection.get("projectScope", ""))
+        inspection["effortHistory"] = effort_history(tasks, rows, main_calls)
         catalog = report.get("project_catalog", {})
         for view in inspection["projects"].values():
             if view["id"] in catalog:
@@ -359,7 +372,9 @@ def render(report_dir, destination, book, *, report=None, summarize_month=None, 
     add_narratives(reviews, report_dir, summarize_month, model, region)
     assets = files("ccmonitor").joinpath("assets")
     template = assets.joinpath("dashboard.html").read_text(encoding="utf-8")
-    for script in ("inspection", "projects", "organization", "reviews", "trends", "navigation", "settings"):
+    template = template.replace("__LAYOUT_CSS__", assets.joinpath("layout.css").read_text(encoding="utf-8"))
+    for script in ("inspection", "projects", "organization", "reviews", "trends", "navigation", "settings",
+                   "overview", "help"):
         template = template.replace(f"__{script.upper()}_JS__", assets.joinpath(f"{script}.js").read_text(encoding="utf-8"))
     # Substitute once so neither transcript nor model text can act as a template marker.
     payloads = {"__TASKS_JSON__": data, "__MONTHLY_JSON__": reviews, "__CONTEXT_JSON__": history,

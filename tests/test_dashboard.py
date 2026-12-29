@@ -245,6 +245,7 @@ class DashboardTests(unittest.TestCase):
         html = self.build("--available-model", "claude-sonnet-5-5")
         task, = self.data(html, "snapshot")
         self.assertEqual(task["pricesByDay"][day], [1_200_000_000, 800_000_000])
+        self.assertEqual(task["modelTrials"], {"unpriced": ["unpriced"]})
         views = self.data(html, "inspection-data")["projects"]
         self.assertEqual(set(views), {"alpha", "beta", "worker"})
         for name, view in views.items():
@@ -288,6 +289,9 @@ class DashboardTests(unittest.TestCase):
             html = self.build("--pricing", str(custom), "--available-model", "claude-opus-5-6")
             t, = self.data(html, "snapshot")
             self.assertTrue(t["flag"])
+            # Lower-tier calls keep their recorded model. Worker models have no trial.
+            self.assertEqual(t["modelTrials"], {"claude-opus-5-6": ["claude-sonnet-5-5"],
+                                                "claude-sonnet-4-6": ["claude-sonnet-4-6"]})
             gap = t["gaps"][day]
             self.assertEqual(gap["recorded"], {unknown: 2, "worker-no-rate": 1})
             self.assertEqual(gap["excludedMain"], 2 + excluded)

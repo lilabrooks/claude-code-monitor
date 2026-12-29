@@ -1,6 +1,7 @@
 // Keep the file URL constant. Project order, available directories and privacy
 // options may change between scans, while browser storage stays in place.
 const assert = require('node:assert/strict');
+const {openSection} = require('./dashboard-appearance.cjs');
 const {execFileSync} = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
@@ -38,13 +39,15 @@ module.exports = async function checkProjectGroups(browser, file) {
       }
     };
     await scan();
-    await click('#efficiencyTab');
+    await openSection(page, '#efficiencyTab');
     await checkDiagnostics(4);
     await click('#project');
+    await click('#clearProjects');
     await click('#projectOptions input[value="api (Project 1)"]');
+    await checkDiagnostics(4);
+    await click('#projectDone');
     await checkDiagnostics(1);
     assert.match(await text('#efficiencyStatus'),/Omitted 3 diagnostic events/);
-    await click('#projectDone');
     await click('[data-pane="history"]');
     assert.match(await text('#historyStatus'),/Omitted 1 compaction/);
     assert.match(await text('#historyRows'),/Before: 100/);
@@ -63,6 +66,7 @@ module.exports = async function checkProjectGroups(browser, file) {
     await scan('(SECOND, WORKER, FIRST), hidden=True');
     await load();
     await click('#applyProjectGroup');
+    await click('#projectDone');
     assert.deepEqual(await page.locator('.project-chip').allTextContents(),['Project 3','Project 2']);
     assert.match(await text('#metrics'),/\$1\.60/);
     await scan('(FIRST, SECOND)');
@@ -70,6 +74,7 @@ module.exports = async function checkProjectGroups(browser, file) {
     assert.match(await text('#projectGroupStatus'),/1 of 2 projects missing/);
     assert.equal(await text('#projectValue'),'All projects');
     await click('#applyProjectGroup');
+    await click('#projectDone');
     assert.match(await text('#projectScope'),/1 group member missing/);
     assert.match(await text('#metrics'),/\$0\.40/);
     await scan('(SECOND,)');
@@ -82,19 +87,26 @@ module.exports = async function checkProjectGroups(browser, file) {
     assert.equal(await page.locator('#savedProjectGroup option').count(),1);
     await page.addInitScript(()=>Object.defineProperty(window,'localStorage',{get(){throw Error('blocked')}}));
     await scan('legacy=True');
-    await click('#efficiencyTab');
+    await openSection(page, '#efficiencyTab');
     await checkDiagnostics(4);
     await click('#project');
+    await click('#clearProjects');
     await click('#projectOptions input[value="api (Project 1)"]');
+    await checkDiagnostics(4);
+    await click('#projectDone');
     await checkDiagnostics(0);
     assert.match(await text('#efficiencyStatus'),/Omitted 12 diagnostic events/);
+    await click('#project');
     await click('#projectGroups summary');
     assert.match(await text('#projectGroupStorage'),/only until this tab/);
     await page.fill('#projectGroupName',group);
     await click('#saveProjectGroup');
-    await click('#clearProjects');
+    await click('#pickerAll');
+    await click('#projectDone');
     await checkDiagnostics(4);
+    await click('#project');
     await click('#applyProjectGroup');
+    await click('#projectDone');
     await checkDiagnostics(0);
     assert.deepEqual(errors,[]);
   } finally {

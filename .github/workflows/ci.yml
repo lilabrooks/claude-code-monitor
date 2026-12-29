@@ -111,7 +111,7 @@ jobs:
           engines=chromium
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || ! git rev-parse --verify --quiet "${BASE_SHA}^{commit}" >/dev/null; then
             engines="chromium firefox webkit"
-          elif ! git diff --quiet "$BASE_SHA" HEAD -- ccmonitor 'tests/dashboard-*.cjs' tests/test_project_identity.py tests/test_repositories.py tests/test_report_integrity.py examples/demo .github/workflows/ci.yml ci/package.json ci/package-lock.json; then
+          elif ! git diff --quiet "$BASE_SHA" HEAD -- ccmonitor 'tests/dashboard-*.cjs' tests/test_dashboard_datasets.py tests/test_effort.py tests/test_project_identity.py tests/test_repositories.py tests/test_report_integrity.py examples/demo .github/workflows/ci.yml ci/package.json ci/package-lock.json; then
             engines="chromium firefox webkit"
           fi
           echo "ENGINES=$engines" >> "$GITHUB_ENV"

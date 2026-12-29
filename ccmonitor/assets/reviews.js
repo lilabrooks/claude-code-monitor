@@ -130,14 +130,27 @@ function storeJournal(next){
  journal=next;
  refreshReviews();
 }
+// Replacing the table removes the dialog's original focus target. Remember
+// its position so that a disappearing item yields its place to the next one.
+let reviewReturn;
 function refreshReviews(){
- currentPage=0;
+ if(el('detail').open&&(pane==='queue'||pane==='tasks')){
+  const body=pane==='queue'?'rows':'explorerRows';
+  const index=[...el(body).querySelectorAll('.inspect')].findIndex(b=>Number(b.dataset.task)===reviewTask.n);
+  if(index>=0)reviewReturn={body,index,pane,page:currentPage};
+ }
  render();
  if(pane==='reviews')renderReviews();
  if(pane==='outcomes')renderOutcomes();
  if(pane==='monthly')renderMonth();
  el('exportReviews').disabled=!journal.size;
 }
+el('detail').addEventListener('close',()=>{
+ const saved=reviewReturn;
+ reviewReturn=null;
+ if(!saved||saved.pane!==pane||el('detail').open)return;
+ focusResult(saved.body,saved.body==='rows'&&saved.page!==currentPage?pageSize-1:saved.index);
+});
 function saveReview(change,message){
  const key=reviewTask.reviewKey;
  const view=el('outcomePanel').hidden?'comparePanel':'outcomePanel';
@@ -278,7 +291,8 @@ function inReviewQueue(t,prices,mode=el('queueVisibility').value){
   case 'dismissed':return r?.decision==='dismiss';
   case 'incorrect':return r?.decision==='incorrect';
   case 'effort':return t.suggested===t.m&&t.why.some(reason=>reason.startsWith('effort '));
-  case 'zero':return prices.low===0&&prices.high===0;
+  case 'estimatedEffort':return prices.effortSaving>0;
+  case 'zero':return prices.low===0&&prices.high===0&&!(prices.history&&prices.effortOnly);
   case 'unpriced':return prices.partial||!prices.comparable;
   case 'increases':return prices.low<0;
   case 'all':return true;
@@ -306,6 +320,28 @@ function moneyChange(original,trial){
  const delta=trial-original;
  return delta===0?'No change':usd(Math.abs(delta))+(delta>0?' more':' less');
 }
+function scenarioSummary(task,plan,baseline,estimate){
+ // Use the same scoped policy trial as Usage. Its historical reduction belongs
+ // to the recommendation alone, even when the user edits or saves a scenario.
+ const prices=task.effortHistory&&taskSpend(task,inPeriod);
+ const effort=prices&&task.trials[0][2];
+ const matches=prices&&(plan.model||task.m)===task.suggested&&plan.effort===effort&&plan.extra===0;
+ const label=plan.extra?'Your scenario':'Fixed usage';
+ const choice=matches?'':escapeText(modelPlan(plan))+' · ';
+ const scenario='<p class="review-result" id="scenarioTotal">'+label+' · '+choice+usd(estimate)+
+  ' · '+moneyChange(baseline,estimate)+'</p>';
+ if(!prices)return scenario;
+ if(!prices.effortTokens){
+  if(!matches)return scenario;
+  return scenario+'<p class="sub" id="historyEstimate">Effort savings unavailable. '+effortUnavailable(prices.history.status)+'</p>';
+ }
+ const source=matches?'Based on history':'Original recommendation only · '+
+  escapeText(modelName(task.suggested)+' · '+effort+' effort');
+ const trial=prices.trials[0];
+ return scenario+'<div id="historyEstimate"><p class="review-result">'+source+' · '+usd(trial)+
+  ' · '+moneyChange(prices.cost,trial)+'</p><p class="sub">Past tasks suggest '+exact(prices.effortTokens)+
+  ' fewer output tokens at lower effort. Quality may vary.</p></div>';
+}
 function compareModels(){
  const t=reviewTask,models=reviewSettings.models;
  const main=reviewEvents.filter(e=>!e.worker);
@@ -313,7 +349,7 @@ function compareModels(){
  el('compareOptions').hidden=!eligible;
  el('noMain').hidden=eligible;
  el('decision').querySelector('[value=try]').disabled=!eligible;
- if(!eligible)return;
+ if(!eligible){showComparisonRecovery(t);return}
  const plan=trialPlan();
  if(!el('scenarioExtra').checkValidity()){
   el('scenarioResults').textContent='Enter extra usage between 0% and 10,000%.';
@@ -355,6 +391,7 @@ function compareModels(){
  if(Number.isFinite(baseline)&&Number.isFinite(selectedCost)){
   if(selectedCost>original)limit='This model is already more expensive at the same usage.';
   else if(selectedCost===0)limit='At these rates extra main-thread usage adds no cost.';
+  else if(selectedCost===original)limit='At this price, any extra main-thread usage increases cost.';
   else limit='Break-even at '+percent(original-selectedCost,selectedCost)+' extra main-thread usage.';
  }
  let warning=pricingWarning(spend,'',false);
@@ -362,9 +399,44 @@ function compareModels(){
   warning+='<p class="price-warning">No rate for '+escapeText(plan.model)+'. Cannot compare '+
    quantity(recordedMain.calls-recordedMain.missing,'priced main call')+'.</p>';
  }
- el('scenarioResults').innerHTML=warning+'<table class="review-table"><thead><tr><th class="metric-label">Fixed usage</th><th>Est. cost</th><th>Difference</th></tr></thead><tbody>'+rows+
-  '</tbody></table><p class="review-result" id="scenarioTotal">Scenario · '+escapeText(modelPlan(plan))+' · '+usd(estimate)+' · '+moneyChange(baseline,estimate)+
-  '</p><p class="sub" id="breakEven">'+limit+'</p>';
+ el('scenarioResults').innerHTML=warning+scenarioSummary(t,plan,baseline,estimate)+
+  '<table class="review-table"><thead><tr><th class="metric-label">Fixed usage</th><th>Est. cost</th><th>Difference</th></tr></thead><tbody>'+rows+
+  '</tbody></table><p class="sub" id="breakEven">'+limit+'</p>';
+}
+// Offer only a reset known to include a main call. Keep dates intact when
+// another project has one in the current period.
+function showComparisonRecovery(t){
+ const note=el('noMain'),main=fullTaskCalls.get(t.n).filter(e=>!e.worker);
+ if(!main.length){
+  note.textContent='This report contains only subagent calls for this task. Comparing models requires a main call.';
+  return;
+ }
+ const dates=!main.some(e=>inPeriod(e.ts));
+ const projects=!dates||!callsByTask.get(t.n).some(e=>!e.worker);
+ const excluded=projects&&dates?'projects and dates':projects?'projects':'dates';
+ note.textContent='Only subagent calls are selected. The main model ran'+
+  (projects?' in another project':'')+(dates?' outside these dates':'')+'. ';
+ const reset=document.createElement('button');
+ reset.type='button';
+ reset.textContent='Show all '+excluded;
+ reset.onclick=()=>{
+  if(dates){drillMonth='';applyPeriod('all')}
+  if(projects)changeProjects([]);
+  else{redraw();if(pane!=='overview')showPane(pane)}
+  inspect(t.n,'comparePanel');
+  el('scenarioModel').focus();
+ };
+ note.append(reset);
+}
+function decisionScope(t,events){
+ const all=fullTaskCalls.get(t.n);
+ const projects=taskProjectLabels(all);
+ if(projects.length>1){
+  const names=projects.length>3?[...projects.slice(0,2),quantity(projects.length-2,'more project')]:projects;
+  return 'This decision applies to the whole task across '+new Intl.ListFormat('en').format(names)+'.';
+ }
+ if(t.split)return 'This decision applies to the whole task, including other directories in this project.';
+ return events.length<all.length?'This decision applies to the whole task across all dates.':'';
 }
 function changeDecision(){
  const action=el('decision').value;
@@ -521,7 +593,7 @@ el('addFollowup').onclick=()=>{
  followupKeys.add(key);
  renderFollowups(laterTask());
 };
-function showPair(){
+function showPair(keepDraft=false){
  const r=journal.get(reviewTask.reviewKey),later=laterTask(),saved=r?.outcome;
  const same=saved&&saved.later===later?.reviewKey;
  const plan=same?saved.plan:r?.plan;
@@ -530,12 +602,12 @@ function showPair(){
  el('pairReport').innerHTML=later?pairDetails(reviewTask,later,plan):'';
  el('saveOutcome').disabled=!later;
  el('outcomeFields').hidden=!later;
- followupKeys=new Set(same?saved.followups:[]);
+ if(!keepDraft)followupKeys=new Set(same?saved.followups:[]);
  renderFollowups(later);
  for(const k of ['Retries','Corrections','Escalation','Quality','Accepted']){
   const field=el('trial'+k);
   field.disabled=!later;
-  field.value=same?saved[k.toLowerCase()]:'';
+  if(!keepDraft)field.value=same?saved[k.toLowerCase()]:'';
  }
  if(saved&&!same){
   el('pairReport').hidden=false;
@@ -543,9 +615,10 @@ function showPair(){
   el('pairReport').insertAdjacentHTML('beforeend','<p>'+note+'</p>');
  }
 }
-function setupOutcome(){
+function setupOutcome(keepDraft=false){
  const t=reviewTask,saved=journal.get(t.reviewKey)?.outcome;
  const options=el('laterTask');
+ const selected=keepDraft?options.value:saved?.later;
  const later=[...reviewTasks.values()].filter(other=>other.requested>t.requested);
  later.sort((a,b)=>Number(b.c===t.c)-Number(a.c===t.c)||a.requested.localeCompare(b.requested));
  const choices=document.createDocumentFragment();
@@ -556,11 +629,11 @@ function setupOutcome(){
  }
  options.replaceChildren(choices);
  options.disabled=!later.length;
- if(saved&&reviewTasks.has(saved.later))options.value=saved.later;
+ if(selected&&reviewTasks.has(selected))options.value=selected;
  el('clearOutcome').disabled=!saved;
- showPair();
+ showPair(keepDraft);
 }
-el('laterTask').onchange=showPair;
+el('laterTask').onchange=()=>showPair();
 el('outcomePanel').onsubmit=e=>{
  e.preventDefault();
  const later=laterTask();
@@ -598,18 +671,21 @@ el('scenarioEffort').add(new Option('Keep recorded effort',''));
 for(const effort of reviewSettings.efforts)el('scenarioEffort').add(new Option(title(effort),effort));
 el('correction').add(new Option('Unspecified',''));
 for(const type of reviewSettings.classes)el('correction').add(new Option(title(type),type));
-function openReview(t,events,view){
+function openReview(t,events,view,keepDraft=false){
  reviewTask=t;
  reviewEvents=events;
- el('laterTask').replaceChildren();
+ // Widening the selection inside the open dialog refreshes the estimates
+ // without erasing unsaved decisions or outcome answers on another tab.
+ if(!keepDraft)el('laterTask').replaceChildren();
+ else if(el('laterTask').options.length)setupOutcome(true);
  el('taskTabs').hidden=!!t.unattributed;
  if(t.unattributed){setTaskView('detailBody');return}
  const r=journal.get(t.reviewKey),plan=r?.plan;
  el('toggleComplete').setAttribute('aria-pressed',String(!!r?.complete));
  el('toggleComplete').textContent=r?.complete?'Undo task completion':'Mark task complete';
  el('reviewSubject').textContent=t.request||displayTask(t)+' · '+t.requested.slice(0,10)+' UTC';
- el('scenarioDates').textContent=(selectedProjects.size?projectPicker.textContent+' · ':'')+selectedStart+' through '+selectedEnd+' UTC · '+quantity(events.length,'call')+
-  (t.flag?'. The policy trial keeps calls at or below the tier ceiling unchanged.':'.');
+ const project=el('projectValue').querySelector('.full-name')||el('projectValue');
+ el('scenarioDates').textContent=(selectedProjects.size?project.textContent+' · ':'')+selectedStart+' through '+selectedEnd+' UTC · '+quantity(events.length,'call')+' for this task.';
  el('scenarioModel').querySelector('[data-unavailable]')?.remove();
  const target=plan?.model??t.suggested;
  const available=reviewSettings.models.some(m=>m.id===target);
@@ -625,9 +701,14 @@ function openReview(t,events,view){
  const effort=plan?.effort??(t.trials?.length===1?t.trials[0][2]:'');
  el('scenarioEffort').value=reviewSettings.efforts.includes(effort)?effort:'';
  el('scenarioExtra').value=plan?.extra??0;
- el('decision').value=r?.decision||'';
+ const scope=el('decisionScope');
+ scope.textContent=decisionScope(t,events);
+ scope.hidden=!scope.textContent;
+ if(!keepDraft){
+  el('decision').value=r?.decision||'';
+  el('correction').value=r?.correction||'';
+ }
  el('clearDecision').disabled=!r?.decision;
- el('correction').value=r?.correction||'';
  compareModels();
  changeDecision();
  setTaskView(view);

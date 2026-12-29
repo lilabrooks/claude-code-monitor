@@ -1,8 +1,32 @@
 // Local preferences only affect presentation. Published flags, costs and narrative inputs stay intact.
+const appearance=el('appearance');
+const schemes=document.querySelectorAll('#appearancePanel input');
+function displayAppearance(mode){
+ document.documentElement.dataset.appearance=mode;
+ appearance.value=mode;
+ for(const input of schemes)input.checked=input.value===mode;
+ el('appearanceButton').title='Appearance · '+title(mode);
+}
+function changeAppearance(mode){
+ displayAppearance(mode);
+ let warning='';
+ try{localStorage.setItem(appearanceKey,mode)}
+ catch{warning='Storage unavailable. Appearance applies to this tab only.'}
+ el('appearanceStatus').textContent=warning;
+ el('preferenceStatus').textContent=warning;
+}
+appearance.onchange=()=>changeAppearance(appearance.value);
+for(const input of schemes)input.onchange=()=>changeAppearance(input.value);
+displayAppearance(document.documentElement.dataset.appearance);
+window.addEventListener('storage',e=>{
+ if(e.key===appearanceKey||e.key===null){
+  displayAppearance(['light','dark'].includes(e.newValue)?e.newValue:'system');
+ }
+});
+
 const queueDefault=el('queueDefault');
 for(const option of el('queueVisibility').options)queueDefault.add(new Option(option.text,option.value));
-queueDefault.value=preferences.queue||'active';
-if(!queueDefault.value)queueDefault.value='active';
+queueDefault.value=preferences.queue||'opportunities';
 queueDefault.onchange=()=>{
  preferences.queue=el('queueVisibility').value=queueDefault.value;
  el('preferenceStatus').textContent=savePreferences()?'Queue preference saved.':'Storage unavailable. Applies to this tab only.';
@@ -12,8 +36,7 @@ const confidenceField=el('queueConfidence');
 if(!Number.isFinite(preferences.confidence)||preferences.confidence<0||preferences.confidence>1)preferences.confidence=null;
 confidenceField.value=preferences.confidence??'';
 el('policyStatus').textContent=(Number.isFinite(reporting.confidence)?
- 'This scan used a minimum class confidence of '+reporting.confidence+'.':'This export does not record the scan threshold.')+
- ' Use --min-confidence on a new scan to change which tasks get flagged.';
+ 'This scan used a minimum class confidence of '+reporting.confidence+'.':'This export does not record the scan threshold.');
 function policyStatus(){
  el('confidenceStatus').textContent='This filter can narrow the existing flags. Scan labels and savings stay unchanged.';
 }
@@ -40,8 +63,10 @@ const rateName={saved:'the saved rate table',configured:'configured rates',expli
 const pricingNotice=(reporting.verified?'':'Unverified legacy report. The scan has no task checksum. ')+
  (reporting.repriced?'Rates differ from the scan. All estimates use the new table. ':'')+
  (reporting.needsPricing?'These rates are not saved with the scan. Supply the same PRICE_FILE to reproduce these estimates. ':'');
-el('reportNotice').hidden=!pricingNotice;
-el('reportNotice').textContent=pricingNotice;
+const rateSummary=[!reporting.verified&&'Unverified legacy report',reporting.repriced?'Rates differ from the scan':
+ reporting.needsPricing&&'Custom rates'].filter(Boolean).join(' · ');
+el('rateSummary').textContent=rateSummary;
+el('rateDetails').textContent=pricingNotice;
 el('pricingHint').textContent=reporting.needsPricing?'Enter the original price file here, or replace PRICE_FILE before running the command.':
  'Leave blank to use the saved or bundled rates. Enter a new price file to recalculate estimates.';
 el('currentPrivacy').textContent='This file uses '+(rateName[reporting.priceOrigin]||'a local price table')+

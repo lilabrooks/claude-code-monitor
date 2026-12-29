@@ -51,6 +51,10 @@ NODE_PATH="$PWD/ci/node_modules" node tests/dashboard-browsers.cjs out/demo/dash
 
 On a Linux runner that needs browser system libraries, use `install --with-deps chromium` in the second command. For a full browser run, install `chromium firefox webkit` and omit the final `chromium` argument from the test command. The [browser tests](tests/dashboard-browsers.cjs) cover cost and token views, queue navigation, task details, and savings sorting at four viewport widths.
 
+[Generated cases](tests/test_dashboard_datasets.py) exercise a quiet first scan, identical requests across six regional projects, 11 flagged requests in four similarly named projects and two full pages of 20 review candidates. The [browser checks](tests/dashboard-datasets.cjs) build those reports from temporary transcripts with the offline classifier. They check the names actually visible on narrow screens, exact selections after removing a project, filter counts and keyboard focus after paging or dismissal.
+
+The [scope checks](tests/dashboard-scope.cjs) cover shared tasks, subagent calls, activity without a task, missing prices, effort estimates and the last pending dismissal. The [repository checks](tests/dashboard-repositories.cjs) compare partial directory selections against whole worktrees and repositories. Run the Python suite for the separate no-matching-calls case.
+
 ## Before pushing
 
 After staging your changes in Git, run:

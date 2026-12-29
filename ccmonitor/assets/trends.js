@@ -6,6 +6,7 @@ const scanDay=Number.isFinite(scanTime)?new Date(scanTime).toISOString().slice(0
 const midnight=day=>Date.parse(day+'T00:00:00Z');
 const shiftDay=(day,n)=>new Date(midnight(day)+n*86400000).toISOString().slice(0,10);
 const usageMode=()=>['subscription','task'].includes(el('reportMode').value);
+const subscriptionMode=()=>el('reportMode').value==='subscription';
 const taskMode=()=>el('reportMode').value==='task';
 const preferencesKey='ccmonitor.trends.v1.'+reviewSettings.scope;
 const validLimit=v=>Number.isFinite(v)&&v>=0;
@@ -21,6 +22,7 @@ let preferences=checkedPreferences(null),trendPage=0,sessionCount=8,trendLength=
 try{preferences=checkedPreferences(JSON.parse(localStorage.getItem(preferencesKey)))}catch{}
 el('reportMode').value=reporting.mode||preferences.mode||'api';
 if(!el('reportMode').value)el('reportMode').value='api';
+tokenDetail=showReads=usageMode();
 for(const name of ['day','session'])el(name+'Limit').value=preferences[name]??'';
 for(const id of ['start','end']){
  el(id).min='';
@@ -34,28 +36,39 @@ function savePreferences(){
 function describeMode(){
  const mode=el('reportMode').value;
  const note={
-  api:'API estimates use the report’s price table.',
-  bedrock:'All selected calls are included. Endpoint estimates use '+(reporting.bundled?'bundled rates. Supply --pricing for your effective rates.':'your local price table. Check that rates include your discounts.'),
-  subscription:'Tokens describe recorded usage. Subscription quota and remaining allowance are unknown. Dollar estimates are for comparison only.',
+  api:'',
+  bedrock:'Endpoint estimates use '+(reporting.bundled?'bundled rates.':'your local price table. Check that rates include your discounts.'),
+  subscription:pane==='overview'?'':'API estimates can’t predict your bill or quota.',
   task:'Active tasks have attributed calls. Mark completed work under Compare & review. Only whole tasks count toward completed averages.'
  };
- const range=pane==='monthly'?' Calendar months use UTC.':quickPeriods[el('period').value]||el('period').value==='custom'?' · '+selectedStart+' through '+selectedEnd+' UTC':'';
+ el('reportNotice').hidden=!pricingNotice||pane==='overview';
  const stamp=Number.isFinite(scanTime)?'Scanned '+new Date(scanTime).toISOString().slice(0,16).replace('T',' ')+' UTC.':'Scan time unavailable. Shortcuts end on the last recorded day.';
- el('modeNote').textContent=note[mode]+' '+stamp+range;
+ el('scanStamp').textContent=stamp;
+ const dates=first?(selectedStart===selectedEnd?selectedStart:selectedStart+' – '+selectedEnd)+' UTC':'No recorded calls';
+ el('scopeDates').textContent=pane==='monthly'?'Report · '+(first?first+' – '+last+' UTC':dates):pane==='trends'?'Report selection · '+dates:dates;
+ el('modeNote').textContent=note[mode];
  el('trendTitle').textContent=usageMode()?'Token use over time':'Spend over time';
  el('oppsTitle').textContent=usageMode()?'Highest usage tasks':'Pending trials';
- el('oppsNote').textContent=usageMode()?'Inspect the largest tasks by tokens, including cache reads.':'Unreviewed tasks with positive savings at fixed usage. The confidence filter applies here. Policy totals include reviewed tasks.';
+ el('oppsNote').textContent=usageMode()?'Inspect the largest tasks by tokens, including cache reads.':'Unreviewed tasks with positive estimated savings. The confidence filter applies here. Policy totals include reviewed tasks.';
 }
 el('reportMode').onchange=()=>{
  preferences.mode=el('reportMode').value;
+ tokenDetail=showReads=usageMode();
+ if(!oneProject()&&['tokens','cost'].includes(el('taskOrder').value))el('taskOrder').value=defaultTaskOrder();
  const saved=savePreferences();
  redraw();
- if(!el('details').hidden&&pane==='trends')renderTrends();
+ if(pane==='trends')renderTrends();
+ if(pane==='projects')renderCatalog();
+ if(pane==='efficiency')renderEfficiency();
+ if(pane==='outcomes')renderOutcomes();
  if(pane==='monthly')renderMonth();
  if(!saved)el('modeNote').textContent+=' Browser storage unavailable. Mode applies to this tab only.';
 };
 function metricCards(cards){
- return cards.map(([label,value,note])=>'<article class="metric"><h2>'+label+'</h2><strong>'+value+'</strong><small>'+note+'</small></article>').join('');
+ return cards.map(([label,value,note])=>{
+  const key=label.startsWith('Estimated cost')?'cost':label.startsWith('Potential ')?'savings':label;
+  return '<article class="metric"><h2>'+label+helpIcon(label,key)+'</h2><strong>'+value+'</strong><small>'+note+'</small></article>';
+ }).join('');
 }
 function marked(t,n){
  return t?.whole&&journal.get(t.reviewKey)?.complete&&Object.values(t.days).reduce((sum,day)=>sum+day[0],0)===n;
@@ -92,6 +105,7 @@ function usageOpportunities(){
  el('opps').innerHTML=ranked.slice(0,3).map(({task:t,sum})=>
   '<button class="opp" data-task="'+t.n+'"><b>'+escapeText(displayTask(t))+'</b><small>'+quantity(sum[0],'call')+
   '</small><strong>'+compact(total(sum))+' →</strong></button>').join('')||'<p class="sub">No attributed tasks in this period.</p>';
+ return ranked[0];
 }
 
 // Count each owner once per group. Unattributed usage stays in totals, out of task averages.
@@ -131,7 +145,7 @@ function groupCalls(calls,key,measure=usageGroup){
  return new Map([...groups].map(([k,v])=>[k,measure(v)]));
 }
 function delta(a,b,comparable){
- if(!comparable||!Number.isFinite(a)||!Number.isFinite(b)||!b)return 'Change unavailable';
+ if(!comparable||!Number.isFinite(a)||!Number.isFinite(b)||!b)return '';
  return a===b?'Unchanged':(a>b?'Up ':'Down ')+percent(Math.abs(a-b),b);
 }
 function trendMetrics(now,prior,comparable){
@@ -139,7 +153,8 @@ function trendMetrics(now,prior,comparable){
   const dollars=key==='cost';
   const previous=prior.count?format(prior[key])+(dollars?partialMark(prior.spend.missing,prior.cost):''):'—';
   const change=delta(now[key],prior[key],comparable&&(!dollars||!(now.spend.missing||prior.spend.missing)));
-  return [label,now.count?format(now[key]):'—','Previous '+previous+' · '+change];
+  const note=prior.count?'Previous '+previous+(change?' · '+change:''):'';
+  return [label,now.count?format(now[key]):'—',note];
  };
  const cost=metric(now.spend.missing&&Number.isFinite(now.cost)?'Estimated cost · Partial':'Estimated cost','cost',usd);
  const tokens=metric('Total tokens','tokens',compact);
@@ -155,8 +170,8 @@ function trendCell(name,content,wide=false){
  return '<td data-label="'+name+'"'+(wide?' class="wide"':'')+'>'+content+'</td>';
 }
 // Use the same task-level trial ranges as Overview, once per task and project.
-function projectUsage(calls){
- const group=usageGroup(calls),members=selectedMembers(clusterFor.get(calls[0].project));
+function projectUsage(calls,members=selectedMembers(clusterFor.get(calls[0].project)),sources=historyTasks){
+ const group=usageGroup(calls);
  const dates=new Map(),spend=new Spend();
  for(const e of calls){
   const n=e.task??0;
@@ -166,14 +181,26 @@ function projectUsage(calls){
  for(const [n,days] of dates){
   // Merge member calls before pricing a single scope choice for a shared task.
   const parts=members.map(name=>projectViews.get(name).parts[n]).filter(Boolean);
-  const source=historyTasks.get(n);
+  const source=sources.get(n);
   const task=parts.length>1?mergeProjectParts(source,parts):projectTask(source,parts[0]);
   spend.merge(taskSpend(task,day=>days.has(day)));
  }
  // A time cutoff can exclude part of a day. Never use a larger daily total.
  if(spend.calls===group.count)group.spend=spend;
- group.savings=spend.calls===group.count?(spend.low<0?savingsText(spend):amountRange(spend.low,spend.high,usd))+partialMark(spend.partial,spend.low):'Unavailable';
+ group.savingsLow=spend.calls===group.count?spend.low:NaN;
+ group.savings=spend.calls===group.count?savingsAmount(spend):'Unavailable';
  return group;
+}
+// Use the conservative end of a range before rounding. Unknown savings rank
+// behind every estimate, with token volume breaking ties in Subscription.
+function compareProjectUsage(a,b){
+ const score=n=>Number.isFinite(n)?n:-Infinity;
+ if(subscriptionMode()){
+  const difference=score(b?.savingsLow)-score(a?.savingsLow);
+  if(difference)return difference;
+ }
+ const measure=usageMode()?'tokens':'cost';
+ return score(b?.[measure])-score(a?.[measure])||0;
 }
 function projectComparison(current,previous,covered){
  const owner=e=>clusterFor.get(e.project);
@@ -183,28 +210,32 @@ function projectComparison(current,previous,covered){
  el('trendPricing').innerHTML=pricingWarning(coverage,'Selected period')+
   pricingWarning(eventSpend(previous),'Previous period',false);
  const names=[...new Set([...now.keys(),...prior.keys()])];
- const measure=usageMode()?'tokens':'cost';
- const rank=name=>Number.isFinite(now.get(name)?.[measure])?now.get(name)[measure]:-1;
- names.sort((a,b)=>rank(b)-rank(a));
+ const savingsHeading=el('projectSavingsHeading');
+ const savingsLabel=subscriptionMode()?'Potential API savings':'Potential savings';
+ savingsHeading.textContent=savingsLabel;
+ if(subscriptionMode())savingsHeading.setAttribute('aria-sort','descending');
+ else savingsHeading.removeAttribute('aria-sort');
+ names.sort((a,b)=>compareProjectUsage(now.get(a),now.get(b))||labelOrder(a.label,b.label));
  el('projectRows').innerHTML=names.map(name=>{
   const a=now.get(name),b=prior.get(name);
   const members=selectedMembers(name);
   const partial=members.length<name.members.length;
   const label='<button class="task-link" data-project="'+escapeText(name.label)+'">'+
-   escapeText(name.label)+'</button><small>'+name.kind+(name.members.length>1?' · '+
+   projectName(name.label)+'</button><small>'+name.kind+(name.members.length>1?' · '+
    (partial?exact(members.length)+' of ':'')+quantity(name.members.length,'directory','directories'):'')+'</small>';
   function stat(key,format){
    const dollars=key==='cost';
    const value=g=>g?format(g[key])+(dollars?partialMark(g.spend.missing,g.cost):''):'—';
    const comparable=covered&&(!dollars||!(a?.spend.missing||b?.spend.missing));
-   return value(a)+'<small>'+(b?'Prev. '+value(b)+' · '+delta(a?.[key],b[key],comparable):'No prior data')+'</small>';
+   const change=delta(a?.[key],b?.[key],comparable);
+   return value(a)+(b?'<small>Prev. '+value(b)+(change?' · '+change:'')+'</small>':'');
   }
   const mix=a?[...a.models.entries()].sort((x,y)=>y[1]-x[1]).map(([m,n])=>
    escapeText(modelName(m))+' '+exact(n)).join('<br>'):'—';
   const cache=a?usd(a.cache)+partialMark(a.spend.missing,a.cache)+'<small>'+usd(a.reads)+' reads<br>'+usd(a.cache-a.reads)+' writes</small>':'—';
   return '<tr'+(selectedProjects.size?' class="picked"':'')+'><th scope="row">'+label+'<small>'+
     (a?quantity(a.tasks,'task')+' · '+quantity(a.count,'call'):'No current calls')+'</small></th>'+
-    trendCell('Est. cost',stat('cost',usd))+trendCell('Potential savings',a?.savings??'—')+trendCell('Tokens',stat('tokens',exact))+
+    trendCell('Est. cost',stat('cost',usd))+trendCell(savingsLabel,a?.savings??'—')+trendCell('Tokens',stat('tokens',exact))+
     trendCell('Tokens / task',stat('perTask',rounded))+trendCell('Cache cost',cache)+trendCell('Model mix by calls',mix,true)+'</tr>';
  }).join('')||'<tr><td colspan="7">No recorded project activity in either period.</td></tr>';
 }
@@ -277,10 +308,23 @@ function drawAlerts(){
  el('limitAlert').hidden=!notices.length;
  el('limitAlert').innerHTML=notices.join(' · ');
 }
-function comparisonWindow(){
+function observedEnd(){
  // The monthly picker supplies a calendar month end, even mid-month.
  // Do not count future dates as observed days or make the end control invalid.
- const through=selectedEnd>scanDay&&selectedStart<=scanDay&&last<=scanDay?scanDay:selectedEnd;
+ return selectedEnd>scanDay&&selectedStart<=scanDay&&last<=scanDay?scanDay:selectedEnd;
+}
+function activityMonth(month){
+ // Bound the label by the selected period, including days with no activity.
+ const [firstDay,lastDay]=monthWindow(month);
+ const start=selectedStart>firstDay?selectedStart:firstDay;
+ const through=observedEnd(),end=through<lastDay?through:lastDay;
+ if(start===firstDay&&end===lastDay)return longMonth(month);
+ const name=new Date(midnight(firstDay)).toLocaleString('en',{month:'short',timeZone:'UTC'});
+ const days=Number(start.slice(-2))+(start===end?'':'–'+Number(end.slice(-2)));
+ return name+' '+days+', '+month.slice(0,4);
+}
+function comparisonWindow(){
+ const through=observedEnd();
  const start=midnight(selectedStart),until=midnight(through)+86400000;
  const valid=until>start,span=valid?until-start:0;
  const end=through===scanDay&&Number.isFinite(scanTime)?scanTime:until;
@@ -311,21 +355,27 @@ function overviewChange(month){
  const label=taskMode()?'Tokens per active task':usageMode()?'Token use':'Estimated cost';
  const now=usageGroup(current),prior=usageGroup(previous);
  const change=delta(now[metric],prior[metric],metric!=='cost'||!(now.spend.missing||prior.spend.missing));
- return label+' · '+change+' vs '+previousStart+' through '+previousLast+' UTC.';
+ return label+' · '+(change||'Change unavailable')+' vs '+previousStart+' through '+previousLast+' UTC.';
 }
 function renderTrends(){
  const {dates,through,days,current,previous,covered}=comparisonWindow();
  trendLength=days;
  el('trendEnd').value=through;
- el('trendDates').textContent=dates;
+ el('trendDates').textContent='Comparison · '+dates;
  const now=usageGroup(current),prior=usageGroup(previous);
  const notes=[];
- if(!covered)notes.push('Partial or unknown scan coverage. Differences are unavailable.');
- if(!now.count||!prior.count)notes.push('A comparison needs calls in both periods. Empty periods have no recorded activity.');
+ if(!now.count||!prior.count)notes.push(!now.count?'No calls recorded in this period.':'No calls recorded in the previous period. Choose a shorter period to compare activity.');
+ if(!covered)notes.push('Partial or unknown scan coverage.');
  if(now.spend.missing||prior.spend.missing)notes.push('Missing rates prevent a cost comparison. Alerts use known costs only.');
  el('coverageNote').textContent=notes.join(' ');
  el('trendTasks').disabled=!now.count;
  trendMetrics(now,prior,covered&&!!now.count&&!!prior.count);
+ const byMonth=groupCalls(current,e=>e.ts.slice(0,7));
+ const visible=[...byMonth].sort(([a],[b])=>b.localeCompare(a)).slice(0,3);
+ el('recentMonths').hidden=visible.length<2;
+ el('monthLinks').innerHTML=visible.map(([month,g])=>
+  '<button class="month-link" data-review="'+month+'">'+activityMonth(month)+'<strong>'+
+  (usageMode()?compact(g.tokens)+' tokens':usd(g.cost)+partialMark(g.spend.missing,g.cost))+' →</strong></button>').join('');
  projectComparison(current,previous,covered);
  dailyGroups=groupCalls(current,e=>e.ts.slice(0,10));
  sessionGroups=groupCalls(current,e=>e.session);
@@ -345,7 +395,7 @@ function exploreTrend(session='',date=''){
  el('start').value=date||selectedStart;
  el('end').value=date||selectedEnd;
  el('taskSession').value=session;
- el('moreFilters').open=!!session;
+ el('dateFilters').open=!!session;
  syncDetailsPeriod();
  redraw();showPane('tasks');
  el('explorerHeading').focus();
@@ -354,7 +404,13 @@ el('trendEnd').onchange=()=>trendPeriod(trendLength);
 el('trends').onclick=e=>{
  const button=e.target.closest('button');
  if(!button)return;
- const {span,project,session,date}=button.dataset;
+ const {span,project,session,date,review}=button.dataset;
+ if(review){
+  showPane('monthly');
+  el('reviewMonth').value=review;
+  renderMonth();
+  el('narrativeCard').focus();
+ }
  if(span)trendPeriod(Number(span));
  if(project){
   const group=[...projectClusters.values()].find(g=>g.label===project);
@@ -440,16 +496,25 @@ function renderOutcomes(){
   }
   groups.get(month).push({before,after,o,trial});
  }
- el('outcomeMetrics').innerHTML=metricCards([
+ const hasReviews=observations||[...journal.keys()].some(key=>{
+  const task=reviewTasks.get(key);
+  return task&&taskCalls(task.n).length;
+ });
+ const action=el('manageTrials');
+ action.dataset.next=hasReviews?'reviews':[...byNumber.values()].some(({task,prices})=>inReviewQueue(task,prices,'opportunities'))?'queue':'tasks';
+ action.textContent=hasReviews?'Open my reviews →':'Review a task →';
+ el('outcomeMetrics').hidden=!observations;
+ el('outcomeMetrics').innerHTML=observations?metricCards([
   ['Acceptable, cheaper and no follow-up',verified?successes+' / '+verified:'—',
    verified?'Verified trials · '+unknown+' with unknown answers':'No verified trials'],
   ['Marked acceptable',observations?accepted+' / '+observations:'—','Your answers across all pairs'],
   ['Lower estimated cost',priced?cheaper+' / '+priced:'—','Whole, priced pairs · excludes follow-up costs']
- ]);
+ ]):'';
  el('outcomeScope').textContent=(observations?quantity(observations,'recorded pair')+
   '. Success requires a lower estimate, explicit acceptance, no retries, corrections or linked follow-ups and no escalation. '+
   'Each pair counts separately, including shared links. These comparisons cannot establish what caused a difference.':
-  'No linked pairs in these dates. In My reviews, use Record outcome to link a comparable later task.')+
+  'No linked pairs in these dates. '+(hasReviews?'In My reviews, use Record outcome to link a comparable later task.':
+   'Save a trial plan on a task, then link a later attempt to compare cost and quality.'))+
   (unmatched?' '+quantity(unmatched,'pair')+' outside this scan.':'');
  el('outcomeExclusions').textContent=excluded.size?'Excluded from verified trials · '+
   [...excluded].map(([reason,n])=>reason+' ('+n+')').join(' · '):'';

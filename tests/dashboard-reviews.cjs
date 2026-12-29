@@ -1,6 +1,7 @@
 // Offline regression checks against the synthetic orchard report. Copy the
 // report so reloads exercise browser storage without touching a user's file.
 const assert = require('node:assert/strict');
+const {openSection} = require('./dashboard-appearance.cjs');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
@@ -24,7 +25,7 @@ async function checkReviewFeatures(browser, file) {
     await page.goto(pathToFileURL(copy).href);
 
     const openReviews = async () => {
-      await page.click('#recommendationsTab');
+      await openSection(page, '#recommendationsTab');
       await page.click('[data-pane="reviews"]');
     };
     const importFile = async (data, message) => {
@@ -101,6 +102,52 @@ async function checkReviewFeatures(browser, file) {
     assert.equal(await page.evaluate(key=>journal.get(key).decision,keys[2]),'keep');
     await page.reload();
     assert.equal(await page.inputValue('#reportMode'),'subscription');
+
+    // Only the first two reviews contribute savings. The four pending tasks
+    // include a sub-cent estimate, so sum before rounding to cents.
+    const metricsBefore = await page.innerText('#metrics');
+    assert.match(metricsBefore, /\$385\.05\s+78% of \$495\.14 at API rates/);
+    const mixed = /\$124\.41 in pending savings · 2 reviewed tasks/;
+    assert.match(await page.innerText('#estimateBasis'),mixed);
+    assert.match(await page.innerText('#reviewPending'),/Review 4 tasks/);
+    await page.selectOption('#reportMode','task');
+    assert.doesNotMatch(await page.innerText('#estimateBasis'),/pending|reviewed/);
+    await page.click('#apiSavings');
+    assert.match(await page.innerText('#comparisonBasis'),mixed);
+    await page.selectOption('#reportMode','subscription');
+    assert.equal(await page.locator('#overviewReviews').count(),1);
+    await page.selectOption('#period','2026-01');
+    assert.match(await page.innerText('#estimateBasis'),/No pending savings · 2 reviewed tasks/);
+    await page.selectOption('#period','2026-02');
+    assert.doesNotMatch(await page.innerText('#estimateBasis'),/pending|reviewed/);
+    await page.selectOption('#period','all');
+
+    // Confidence hides Task 6. A broader queue view must not bring it
+    // or previously reviewed suggestions back into the pending amount.
+    await page.evaluate(() => {
+      preferences.confidence=0.9;
+      el('queueVisibility').value='all';
+      render();
+    });
+    assert.equal(await page.innerText('#metrics'),metricsBefore);
+    assert.match(await page.innerText('#estimateBasis'),/\$124\.33 in pending savings · 2 reviewed tasks/);
+    await page.click('#reviewPending');
+    assert.equal(await page.inputValue('#queueVisibility'),'opportunities');
+    assert.deepEqual(await page.locator('#rows .inspect').evaluateAll(nodes=>nodes.map(n=>n.dataset.task)),
+      ['16','13','10']);
+    await page.click('#back');
+
+    // A missing price and a range leave only Tasks 16 and 10 in the queue.
+    await page.evaluate(() => {
+      byNumber.get(13).task.pricesByDay['2026-02-09']=[null,null];
+      const task=byNumber.get(16).task;
+      task.trials=[['small','Sonnet','medium'],['large','Opus','high']];
+      task.pricesByDay['2026-02-18']=[10e9,2e9,4e9];
+      render();
+    });
+    assert.match(await page.innerText('#estimateBasis'),/\$6\.01–\$8\.01 in pending savings on matched calls/);
+    assert.match(await page.innerText('#reviewPending'),/Review 2 tasks/);
+    await page.reload();
     await openReviews();
 
     // Link a later corrective task through the UI. This is synthetic money in
@@ -123,7 +170,7 @@ async function checkReviewFeatures(browser, file) {
     await page.click('#close');
     const linked = JSON.parse(await download('#exportReviews'));
     assert.deepEqual(linked.records[0].outcome.followups,[keys[14]]);
-    await page.click('#trendsTab');
+    await openSection(page, '#trendsTab');
     await page.click('[data-pane="outcomes"]');
     assert.match(await page.innerText('#outcomeGroups'),/Combined \$0\.918/);
     assert.equal(await page.innerText('#outcomeMetrics article:first-child strong'),'0 / 1');
