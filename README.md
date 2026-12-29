@@ -7,25 +7,32 @@
 
 Claude Code Monitor turns local Claude Code transcripts into a searchable HTML dashboard.
 See which projects use the most tokens, trace a costly task back to individual calls, and
-compare model prices at the same usage. The default scan and dashboard work offline.
+estimate savings from changing models or lowering effort. The default scan and dashboard work offline.
 
 [Open the interactive demo](https://lilabrooks.github.io/claude-code-monitor/) · [Run locally](#run-locally) · [Use your own sessions](#use-your-own-sessions)
 
-**On a Claude subscription?** Choose **Reporting mode → Subscription** for tokens, calls and
-usage per task. Dollar figures estimate API costs at the selected rates. The monitor has no
-access to your subscription payments, credit purchases or remaining quota.
+**On a Claude subscription?** Choose **Reporting mode → Subscription** to see total tokens
+and **Potential API savings** side by side. The estimate combines model price differences
+with [possible reductions in output tokens](docs/configuration.md#estimating-savings-from-lower-effort)
+when there is enough comparable history. It cannot predict your subscription bill or remaining quota.
 
 ## Try the demo
 
 The online demo uses [synthetic transcripts](examples/demo/projects/orchard/) from an orchard project.
 Start with **All dates** and **API cost**. You can explore the report without signing in.
 
-![Orchard overview with 17 active tasks, 316 calls and cache writes as the largest estimated cost](docs/images/demo-dashboard.png)
+![Orchard overview showing estimated cost, potential savings and six tasks to review](docs/images/demo-dashboard.png)
 
 The demo covers **44,232,069 tokens** across January and February 2026. The **$495.14**
 estimate includes cache reads and writes. The **$385.05** in potential savings assumes the
 suggested models use the same tokens and cache as the originals. Actual usage and result
-quality can change. [Inspect the largest task](#investigate-a-task) to see how the comparison works.
+quality can change. [Inspect the largest saving](#investigate-a-task) to see how the comparison works.
+
+Use the top-left button to show or hide the sidebar. The half-filled circle at the top right
+opens **Appearance**. Choose **System**, **Light** or **Dark** in any section.
+
+Hover over a **?**, focus it with Tab or tap it for a short explanation. Escape closes the help.
+Open **Cost breakdown** to see where the tokens went.
 
 ### Run locally
 
@@ -92,21 +99,26 @@ python3 -m ccmonitor compare --days 7
 
 ## Compare projects and days
 
-1. Choose a **Report period**, then open **Projects**. **Repository** groups directories and linked
-   Git worktrees. Expand a repository or change **Group by** to **Worktree** or **Directory**.
-2. Search by name or use **Show** to find verified, unverified, historical or mapped directories.
-   To see active directories, choose **Last 30 days** as the period and check **Calls in last 30 days**.
-3. Check individual rows or choose **Add matches**. Checking a filtered repository selects only
-   matching directories. **Done** closes the picker.
-4. Open **Trends → Projects & days** to compare projects side by side.
-   Select a day or session to see the tasks behind it.
+1. Choose a **Period**. In **Subscription**, Overview shows the three projects with the largest
+   potential API savings alongside their token and call counts. Select a row to open that project.
+   The top three tasks show **Model used → Recommended** alongside potential savings.
+   Each model’s effort level appears just below its name. **Incl. effort** marks savings
+   based in part on earlier sessions. Select the lower-effort amount in Overview to see those tasks.
+   Choose **View all tasks** to compare the whole project or select a task for the calculation.
+2. Open **Projects** to compare every project. Clear **All projects** and check the ones you want.
+   Check **Pending selection** at the bottom, then choose **Apply** to see their combined totals.
+3. In **Trends → Projects & days**, select a day or session to see the tasks behind it.
 
-The orchard demo has one project. This separate synthetic example combines the `dev` directory
-from `atlas` with the `plugin` repository.
+The orchard demo has one project. This separate synthetic example combines `atlas` and `plugin`.
 
-![Project picker showing two selected directories across two Git repositories with calls in February](docs/images/demo-projects.png)
+![Pending selection of atlas and plugin across seven directories](docs/images/demo-projects.png)
 
-Search and status filters narrow the list. Checked directories determine report totals.
+For finer control, open **Search and group projects** or select the project name above the report.
+**Group by** switches between repositories, worktrees and directories. Search by name or use
+**Show** to filter by status. To focus on just the matches, choose **Clear selection**, then
+**Add matches**. Checking a filtered repository selects only matching directories. Choose
+**Apply** to update the report. **Cancel** or Escape discards changes to the selection and grouping.
+
 **Reset filters** keeps your selection. **Show all projects** restores all projects for the same dates.
 Use **Saved groups** to reuse a selection in the same browser. A task that spans two selected
 projects counts once in the combined total.
@@ -118,12 +130,19 @@ Use **Mappings** to [assign them to a project](docs/configuration.md#repository-
 
 ## Investigate a task
 
-In the demo’s **API cost** view, choose **Exploration** for January 2026 under **Pending trials**.
-Select the frost-alarm request in the review queue. Of its **$179.23** estimated cost,
+**Tasks → All tasks** shows each task’s estimated savings, used and suggested models and
+reasoning effort even when you sort by tokens or cost. Open **Filters** to narrow the results.
+On a phone, choose **Show results** to close the filters and jump to the matching tasks.
+**Next** and **Previous** move focus to the first task on the new page.
+
+In the demo’s **API cost** view, choose **Review 6 tasks**. The queue starts with the largest
+pending saving. Both **Overview** and **Recommendations** start with the same six pending
+opportunities in a fresh report. To include the seventh active flag, choose **Exclude dismissed**.
+Select the frost-alarm request. Of its **$179.23** estimated cost,
 **$159.02** came from cache writes across 72 calls. Pricing those calls at Sonnet 5.5 rates
 gives **$23.57**. A trial can tell you whether that model handles the task well.
 
-![Task 1 compares Opus 4.1 with a Sonnet 5.5 trial at $23.57 and breaks down usage by token type](docs/images/demo-review-queue-detail.png)
+![Orchard task 1 compares Opus 4.1 with a Sonnet 5.5 trial at $23.57 and highlights cache writes](docs/images/demo-review-queue-detail.png)
 
 - Open **Tasks → All tasks** to search by task number, ID or embedded request text.
   To search excerpts from unflagged tasks, rebuild the dashboard with `--include-requests`.
@@ -132,6 +151,7 @@ gives **$23.57**. A trial can tell you whether that model handles the task well.
   The counters cannot identify exactly which content was reused.
 - In **Compare & review**, choose an alternative model and adjust **Extra main-thread usage**.
   Save **Try next time** to record a plan. You still choose the model in Claude Code.
+  Overview keeps the original estimate and shows how much is still pending.
   After trying the change, rescan both tasks and open **Recommendations → My reviews** to
   [record the outcome](docs/configuration.md#model-comparisons-and-personal-reviews).
 - **Trends → Monthly review** shows changes by task type. **Trial outcomes** shows whether a

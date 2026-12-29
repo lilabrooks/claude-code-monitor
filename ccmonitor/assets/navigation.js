@@ -4,7 +4,47 @@ const submenus=[...document.querySelectorAll('[data-submenu]')];
 const paneButtons=[...document.querySelectorAll('[data-pane]')];
 let overviewReturn;
 
+// Move the same controls into a native modal on narrow screens. The drawer
+// traps focus, supports Escape and returns focus to the original toggle.
+const sidebar=el('sidebar'),drawer=el('navDrawer'),navToggle=el('navToggle');
+const narrowWindow=matchMedia('(max-width:1023px)');
+let sidebarCollapsed=false;
+function updateSidebar(){
+ const narrow=narrowWindow.matches;
+ if(narrow)drawer.append(sidebar);
+ else{
+  if(drawer.open)drawer.close();
+  drawer.after(sidebar);
+ }
+ sidebar.hidden=!narrow&&sidebarCollapsed;
+ navToggle.setAttribute('aria-expanded',String(narrow?drawer.open:!sidebarCollapsed));
+}
+navToggle.onclick=()=>{
+ if(narrowWindow.matches){
+  drawer.showModal();
+  navToggle.setAttribute('aria-expanded','true');
+  sidebar.querySelector('[aria-pressed=true]').focus();
+ }else{
+  sidebarCollapsed=!sidebarCollapsed;
+  updateSidebar();
+ }
+};
+drawer.onclose=()=>navToggle.setAttribute('aria-expanded',String(!narrowWindow.matches&&!sidebarCollapsed));
+el('closeNav').onclick=()=>drawer.close();
+drawer.onclick=e=>{if(e.target===drawer)drawer.close()};
+narrowWindow.addEventListener('change',updateSidebar);
+updateSidebar();
+for(const toggle of document.querySelectorAll('.column-switch')){
+ toggle.onclick=()=>{
+  const table=el(toggle.getAttribute('aria-controls'));
+  toggle.setAttribute('aria-pressed',String(table.classList.toggle('expanded')));
+ };
+}
+
 function selectSection(section){
+ if(section!=='projects')catalogDraft=null;
+ document.querySelector('main').dataset.sectionName=section;
+ el('projectList').hidden=section!=='projects';
  for(const button of mainSections){
   const selected=button.dataset.section===section;
   button.setAttribute('aria-pressed',String(selected));
@@ -29,15 +69,18 @@ function showPane(next){
   if(monthlyReviews[endMonth])el('reviewMonth').value=endMonth;
  }
  if(fromOverview&&!overviewReturn)overviewReturn=rememberOverview();
+ const savedPeriod=overviewReturn?.period;
+ el('back').textContent=savedPeriod==='all'&&el('period').value!=='all'?'← Back to all dates':'← Back to overview';
  pane=next;
  const active=paneButtons.find(button=>button.dataset.pane===pane);
- selectSection(active?active.closest('nav').dataset.submenu:'settings');
+ selectSection(active?active.closest('nav').dataset.submenu:next);
  for(const button of paneButtons){
   button.setAttribute('aria-pressed',String(button===active));
   el(button.getAttribute('aria-controls')).hidden=button!==active;
  }
  el('detailFilters').hidden=!['queue','types','tasks'].includes(pane);
- el('queueSortLabel').hidden=pane!=='queue';
+ el('queueControls').hidden=pane!=='queue';
+ el('explorerControls').hidden=el('moreFilters').hidden=pane!=='tasks';
  el('typePortfolio').hidden=el('timeline').hidden=pane!=='types';
  if(fromOverview)redraw();
  updateQueueContext();
@@ -49,6 +92,7 @@ function showPane(next){
  if(pane==='monthly')renderMonth();
  if(pane==='history')renderHistory();
  if(pane==='settings')renderShare();
+ if(pane==='projects')renderCatalog();
 }
 function showOverview(restore){
  const saved=restore&&overviewReturn;
@@ -66,7 +110,7 @@ function showOverview(restore){
  if(saved){
   const button=saved.month?[...el('opps').querySelectorAll('button')].find(b=>
    b.dataset.month===saved.month&&b.dataset.kind===saved.kind):saved.id&&el(saved.id);
-  (button||el('summaryTab')).focus({preventScroll:true});
+  (button&&button.getClientRects().length?button:el('pageTitle')).focus({preventScroll:true});
   window.scrollTo(0,saved.y);
  }
 }
@@ -88,6 +132,10 @@ function openFromOverview(trigger,next){
   el('queueSort').value='saveDesc';
   drillMonth=month;drillOrigin='Overview';
  }
+ if(['reviewPending','reviewComparison','reviewEffort'].includes(trigger.id)&&next==='queue'){
+  el('queueVisibility').value=trigger.id==='reviewEffort'?'estimatedEffort':'opportunities';
+  el('queueSort').value='saveDesc';
+ }
  if(trigger.id==='priceIncreases'){
   el('queueVisibility').value='increases';
   el('queueSort').value='saveAsc';
@@ -95,20 +143,26 @@ function openFromOverview(trigger,next){
  if(next==='monthly')el('reviewMonth').value=trigger.dataset.reviewMonth;
  showPane(next);
  const target={monthly:'narrativeCard',trends:'trendHeading',tasks:'explorerHeading',
-  efficiency:'efficiencyHeading',queue:'queueHeading'};
+  efficiency:'efficiencyHeading',queue:'queueHeading',projects:'projectHeading',reviews:'reviewFilter'};
  el(target[next]).focus();
 }
 for(const button of mainSections)button.onclick=()=>{
+ if(drawer.open)drawer.close();
+ window.scrollTo(0,0);
  const section=button.dataset.section;
  if(section==='overview')showOverview(false);
  else{
   const menu=submenus.find(nav=>nav.dataset.submenu===section);
-  showPane(menu?menu.querySelector('button').dataset.pane:'settings');
+  showPane(menu?menu.querySelector('button').dataset.pane:section);
  }
 };
 for(const button of paneButtons)button.onclick=()=>showPane(button.dataset.pane);
 el('back').onclick=()=>showOverview(true);
-for(const [id,next] of Object.entries({openTasks:'tasks',openTrends:'trends',openEfficiency:'efficiency',openMonthlySummary:'monthly'})){
+el('reviewPending').onclick=()=>openFromOverview(el('reviewPending'),el('reviewPending').dataset.next);
+el('topUsageTask').onclick=()=>inspect(Number(el('topUsageTask').dataset.task));
+el('reviewComparison').onclick=()=>openFromOverview(el('reviewComparison'),'queue');
+el('viewProjects').onclick=()=>openFromOverview(el('viewProjects'),'projects');
+for(const [id,next] of Object.entries({viewProjectTasks:'tasks',openTasks:'tasks',openTrends:'trends',openEfficiency:'efficiency',openMonthlySummary:'monthly'})){
  el(id).onclick=()=>openFromOverview(el(id),next);
 }
 el('priceIncreases').onclick=()=>openFromOverview(el('priceIncreases'),'queue');
@@ -134,12 +188,25 @@ el('findings').onclick=e=>{
  openFromOverview(button,'efficiency');
  const diagnostic=el('eff-'+button.dataset.diagnostic);
  if(diagnostic){diagnostic.open=true;diagnostic.querySelector('summary').focus()}
- else el('efficiencyCosts').scrollIntoView({block:'center'});
+ else{el('efficiencyBreakdown').open=true;el('efficiencyBreakdown').querySelector('summary').focus()}
 };
 el('manageTrials').onclick=()=>{
- el('reviewFilter').value='';
- showPane('reviews');
- el('reviewFilter').focus();
+ const next=el('manageTrials').dataset.next;
+ if(next==='reviews'){
+  el('reviewFilter').value='';
+  showPane('reviews');
+  el('reviewFilter').focus();
+  return;
+ }
+ if(next==='queue'){
+  el('queueVisibility').value='opportunities';
+  el('queueSort').value='saveDesc';
+  redraw();
+  focusQueue();
+ }else{
+  showPane('tasks');
+  el('explorerHeading').focus();
+ }
 };
 el('configureLimits').onclick=()=>{
  showPane('settings');

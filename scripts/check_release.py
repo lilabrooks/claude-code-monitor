@@ -60,8 +60,14 @@ def check_archives(dist, files):
             }
             check(member.isfile() and (name in files or name in metadata), f"Unexpected source file: {name}")
             names.add(name)
-        required = (set(PUBLIC_DATA) - {"pricing.json"}) | {"LICENSE", "README.md"}
-        required.update(name for name in files if name.startswith("docs/images/"))
+        # The source archive ships the offline test suite. A helper absent from
+        # MANIFEST.in can break that suite while the wheel still works.
+        required = (set(PUBLIC_DATA) - {"pricing.json"}) | {
+            "LICENSE", "README.md", "pyproject.toml", "ci/package.json", "ci/package-lock.json",
+        }
+        required.update(name for name in files if name.startswith((
+            "ccmonitor/", "docs/images/", "scripts/", "tests/", "experiments/classifier-comparison/",
+        )))
         check(required <= names, f"Missing from source distribution: {sorted(required - names)}")
 
     with zipfile.ZipFile(wheel) as archive:

@@ -1,5 +1,18 @@
 // Keep list filters separate from the exact directories in the report selection.
 const projectViews=new Map(Object.entries(inspection.projects));
+// Learn once from earlier sessions in this report. Only the selected
+// days and directories contribute their share of an estimated reduction.
+for(const task of reportTasks){
+ const history=inspection.effortHistory?.tasks[task.n];
+ if(!history)continue;
+ task.effortHistory=history;
+ task.effortByDay={};
+ for(const [name,day,amount,tokens] of history.slices||[]){
+  const part=projectViews.get(name).parts[task.n];
+  if(part)(part.effortByDay??={})[day]=[amount,tokens];
+  add(task.effortByDay[day]??=[0,0],[amount,tokens]);
+ }
+}
 const projectPicker=el('project'),projectMenu=el('projectMenu'),projectSearch=el('projectSearch');
 const projectNames=[...projectViews.keys()].sort(labelOrder);
 const projectOptions=el('projectOptions'),projectStatus=el('projectStatus'),projectActive=el('projectActive');
@@ -15,6 +28,8 @@ const projectStatusHelp={
  mapped:'Folders assigned manually. Repository view groups them under their target.'
 };
 let selectedProjects=new Set(),pickerRows=[],projectMatches=new Set();
+let projectDraft,originalGrouping,finishProjectGrouping,groupMissing=0;
+const pickerAll=el('pickerAll');
 
 // Compute this once per opening from the whole snapshot. allCalls is already
 // scoped to the report selection and would hide other projects as you check rows.
@@ -40,6 +55,18 @@ function matchesProjectStatus(name,status){
  if(status==='unmapped')return directoryStatus(name)!=='git'&&!mappedDirectories.has(name);
  return status==='all'||directoryStatus(name)===status;
 }
+// Saved selections are directories. A partially checked repository still
+// contributes one project, even when its individual directories have chips.
+function selectionCounts(names){
+ const groups=new Set(Array.from(names,name=>clusterFor.get(name)));
+ let available=0;
+ for(const group of groups)available+=group.members.length;
+ const partial=names.size<available;
+ const directories=(partial?exact(names.size)+' of ':'')+quantity(available,'directory','directories');
+ const projects=quantity(groups.size,'project');
+ return {projects,directories,partial,grouped:available>groups.size,
+  summary:projectMode.value==='directory'?directories:projects+' · '+directories};
+}
 function projectRow(label,members,child=false){
  const row=document.createElement('div'),text=document.createElement('label'),input=document.createElement('input');
  row.className='project-row'+(child?' project-member':'');
@@ -54,7 +81,7 @@ function projectRow(label,members,child=false){
 }
 function drawProjectOptions(){
  projectOptions.replaceChildren(el('projectEmpty'));
- const picked=g=>g.members.some(name=>selectedProjects.has(name));
+ const picked=g=>g.members.some(name=>projectDraft.has(name));
  const ordered=[...projectClusters.values()].sort((a,b)=>Number(picked(b))-Number(picked(a))||labelOrder(a.label,b.label));
  pickerRows=ordered.map(group=>{
   const {label,members}=group,head=projectRow(label,members);
@@ -96,7 +123,7 @@ function filterProjects(resetScroll=true){
  let rows=0;
  function update({row,input,note},visible){
   row.hidden=!visible;
-  const n=input.members.filter(name=>selectedProjects.has(name)).length;
+  const n=input.members.filter(name=>projectDraft.has(name)).length;
   input.checked=n>0&&n===input.members.length;
   input.indeterminate=n>0&&!input.checked;
   if(!visible)return;
@@ -128,11 +155,16 @@ function filterProjects(resetScroll=true){
   for(const child of children)update(child,expanded&&projectMatches.has(child.input.value));
  }
  const count=projectMatches.size;
- const hidden=[...selectedProjects].filter(name=>!projectMatches.has(name)).length;
- el('projectCount').textContent=selectedProjects.size?exact(selectedProjects.size)+' selected'+(hidden?' · '+exact(hidden)+' hidden':''):'All projects';
+ const hidden=[...projectDraft].filter(name=>!projectMatches.has(name)).length;
+ checkSelection(pickerAll,projectDraft);
+ const counts=selectionCounts(projectDraft);
+ el('projectCount').textContent=pickerAll.checked?'All projects':projectDraft.size?
+  (counts.grouped?counts.summary:exact(projectDraft.size))+' selected'+(hidden?' · '+exact(hidden)+' hidden':''):'Select a project';
+ el('projectDone').disabled=el('clearProjects').disabled=!projectDraft.size;
+ updateProjectGroups();
  el('projectMatches').textContent=(projectMode.value==='directory'?'':quantity(rows,'project')+' · ')+quantity(count,'directory','directories');
  el('projectEmpty').hidden=count>0;
- el('addProjects').disabled=![...projectMatches].some(name=>!selectedProjects.has(name));
+ el('addProjects').disabled=![...projectMatches].some(name=>!projectDraft.has(name));
  if(resetScroll)projectOptions.scrollTop=0;
 }
 function sizeProjectSheet(){
@@ -142,16 +174,24 @@ function sizeProjectSheet(){
  projectMenu.style.setProperty('--project-bottom',Math.max(0,innerHeight-viewport.height-viewport.offsetTop)+'px');
 }
 function presentProjectMenu(){
- if(projectMenu.open)projectMenu.close();
- if(projectSheet.matches){
-  sizeProjectSheet();
-  projectMenu.showModal();
- }else{
-  projectMenu.show();
-  projectSearch.focus();
+ // The Projects table has its own pending selection. While editing it in
+ // the picker, only the picker can accept input or commit a selection.
+ const modal=projectSheet.matches||pane==='projects';
+ if(projectSheet.matches)sizeProjectSheet();
+ if(projectMenu.open){
+  if(modal===projectMenu.matches(':modal'))return;
+  // Closing can restore focus outside the picker during a viewport change.
+  projectMenu.hidden=true;
+  projectMenu.close();
+  projectMenu.hidden=false;
  }
+ if(modal)projectMenu.showModal();else projectMenu.show();
+ if(!projectSheet.matches)projectSearch.focus();
 }
 function openProjects(){
+ projectDraft=new Set(catalogDraft??projectSelection());
+ originalGrouping=projectMode.value;
+ groupMissing=0;
  projectPicker.setAttribute('aria-expanded','true');
  projectMenu.hidden=false;
  projectSearch.value='';
@@ -160,7 +200,10 @@ function openProjects(){
  presentProjectMenu();
  projectMenu.querySelector('.project-body').scrollTop=0;
 }
-function closeProjects(focus=false){
+function closeProjects(focus=false,apply=false){
+ if(projectMenu.hidden)return;
+ if(originalGrouping!==projectMode.value)finishProjectGrouping(apply);
+ projectDraft=null;
  projectMenu.hidden=true;
  projectMenu.close();
  projectPicker.setAttribute('aria-expanded','false');
@@ -168,16 +211,24 @@ function closeProjects(focus=false){
 }
 function renderProjectSelection(){
  const selections=selectionLabels(),n=selections.length;
- el('projectValue').textContent=n===1?selections[0].label:n?quantity(n,'project'):'All projects';
+ const counts=selectionCounts(selectedProjects);
+ const summary=counts.partial||projectMode.value==='directory'?counts.summary:counts.projects;
+ el('projectValue').innerHTML=n===1?projectName(selections[0].label):n?summary:'All projects';
  projectPicker.title=selections.map(g=>g.label).join(', ')||'All projects';
  projectPicker.classList.toggle('active',!!n);
  const scope=el('projectScope');
  scope.hidden=!n;
  scope.replaceChildren(el('allProjects'));
- for(const {label,members} of selections.slice(0,4)){
+ if(n===1&&counts.partial){
+  const portion=document.createElement('span');
+  portion.textContent=counts.directories+' selected';
+  scope.prepend(portion);
+ }
+ // A single selection is already named by the project picker.
+ for(const {label,members} of n===1?[]:selections.slice(0,4)){
   const button=document.createElement('button');
   button.className='project-chip';
-  button.textContent=label;
+  button.innerHTML=projectName(label);
   button.setAttribute('aria-label','Remove '+label);
   button.onclick=()=>{
    changeProjects([...selectedProjects].filter(item=>!members.includes(item)));
@@ -191,8 +242,6 @@ function renderProjectSelection(){
   more.onclick=openProjects;
   scope.insertBefore(more,el('allProjects'));
  }
- el('clearProjects').disabled=!n;
- updateProjectGroups();
  if(!projectMenu.hidden)filterProjects(false);
 }
 projectPicker.onclick=()=>projectMenu.hidden?openProjects():closeProjects(true);
@@ -200,7 +249,7 @@ projectSheet.addEventListener('change',()=>{if(!projectMenu.hidden)presentProjec
 for(const event of ['resize','scroll'])window.visualViewport?.addEventListener(event,sizeProjectSheet);
 projectMenu.oncancel=e=>{e.preventDefault();closeProjects(true)};
 projectMenu.onclick=e=>{
- if(e.target===projectMenu&&e.clientY<projectMenu.getBoundingClientRect().top)closeProjects(true);
+ if(pane!=='projects'&&e.target===projectMenu&&e.clientY<projectMenu.getBoundingClientRect().top)closeProjects(true);
 };
 projectStatus.onchange=projectActive.onchange=()=>filterProjects();
 el('resetProjectFilters').onclick=()=>{
@@ -225,23 +274,36 @@ projectOptions.onkeydown=e=>{
  const next=visible.indexOf(e.target)+(e.key==='ArrowDown'?1:-1);
  (next<0?projectSearch:visible[next])?.focus();
 };
-projectOptions.onchange=e=>{
- const names=new Set(selectedProjects);
- for(const name of e.target.members){
-  if(e.target.checked)names.add(name);else names.delete(name);
+function editSelection(names,checked){
+ groupMissing=0;
+ for(const name of names){
+  if(checked)projectDraft.add(name);else projectDraft.delete(name);
  }
- changeProjects(names);
-};
+ filterProjects(false);
+}
+projectOptions.onchange=e=>editSelection(e.target.members,e.target.checked);
+pickerAll.onchange=()=>editSelection(projectNames,pickerAll.checked);
 el('addProjects').onclick=()=>{
- changeProjects([...selectedProjects,...projectMatches]);
+ editSelection(projectMatches,true);
  if(!projectSheet.matches)projectSearch.select();
 };
-el('clearProjects').onclick=()=>{changeProjects([]);if(!projectSheet.matches)projectSearch.select()};
-el('projectDone').onclick=()=>closeProjects(true);
-el('allProjects').onclick=()=>{changeProjects([]);closeProjects(true)};
-el('projectFilter').onkeydown=e=>{
- if(e.key==='Escape'&&!projectMenu.hidden){e.preventDefault();closeProjects(true)}
+el('clearProjects').onclick=()=>{editSelection(projectNames,false);if(!projectSheet.matches)projectSearch.select()};
+el('projectCancel').onclick=()=>closeProjects(true);
+el('projectDone').onclick=()=>{
+ const names=pickerAll.checked?[]:[...projectDraft];
+ closeProjects(true,true);
+ changeProjects(names);
+ if(groupMissing){
+  const note=document.createElement('span');
+  note.textContent=quantity(groupMissing,'group member')+' missing from this scan.';
+  el('projectScope').append(note);
+ }
 };
+el('allProjects').onclick=()=>{changeProjects([]);closeProjects(true)};
+// Redrawing the grouping can remove a focused checkbox on desktop.
+document.addEventListener('keydown',e=>{
+ if(e.key==='Escape'&&!projectMenu.hidden){e.preventDefault();closeProjects(true)}
+});
 for(const event of ['click','focusin'])document.addEventListener(event,e=>{
  if(!projectMenu.hidden&&!el('projectFilter').contains(e.target))closeProjects();
 },true);
@@ -292,21 +354,21 @@ const updateProjectGroups=(()=>{
   const names=ids.map(id=>byId.get(id)).filter(Boolean);
   return {names,missing:ids.length-names.length};
  }
- function selection(){return [...selectedProjects].map(name=>projectViews.get(name).id)}
+ function selection(){return [...projectDraft].map(name=>projectViews.get(name).id)}
  function update(message=''){
   const {names,missing}=members(),name=input.value.trim();
   const invalid=selection().some(id=>!id);
-  save.disabled=!selectedProjects.size||!name||groups.has(name)||invalid;
+  save.disabled=!projectDraft.size||!name||groups.has(name)||invalid;
   remove.disabled=!picker.value;
   remove.textContent='Delete';
   apply.disabled=!names.length;
-  apply.textContent=missing&&names.length?'Apply '+exact(names.length):'Apply';
+  apply.textContent=missing&&names.length?'Load '+exact(names.length):'Load';
   status.textContent=message||
    (missing?exact(missing)+' of '+exact(missing+names.length)+' projects missing from this scan. '+
-    (names.length?'Apply only the available projects?':'Selection unchanged.'):
+    (names.length?'Load only the available projects?':'Selection unchanged.'):
     groups.has(name)?'Choose a different name. This group already exists.':
     invalid?'This selection includes a project without a stable identifier.':
-    !selectedProjects.size?'Check projects to save a group.':'');
+    !projectDraft.size?'Check projects to save a group.':'');
  }
  options();
  picker.onchange=input.oninput=()=>update();
@@ -316,7 +378,8 @@ const updateProjectGroups=(()=>{
   persist();
   options(name);
   input.value='';
-  update('Saved '+quantity(selectedProjects.size,'project')+'.');
+  const counts=selectionCounts(projectDraft);
+  update('Saved '+(counts.grouped?counts.summary:counts.projects)+'.');
  };
  input.onkeydown=e=>{if(e.key==='Enter'&&!e.isComposing)save.click()};
  remove.onclick=()=>{
@@ -329,13 +392,10 @@ const updateProjectGroups=(()=>{
  apply.onclick=()=>{
   const {names,missing}=members();
   if(!names.length)return;
-  changeProjects(names);
-  if(missing){
-   const note=document.createElement('span');
-   note.textContent=quantity(missing,'group member')+' missing from this scan.';
-   el('projectScope').append(note);
-  }
-  closeProjects(true);
+  groupMissing=missing;
+  projectDraft=new Set(names);
+  filterProjects();
+  update('Group loaded. Choose Apply to update the report.');
  };
  return update;
 })();
@@ -372,10 +432,13 @@ function projectCoverage(compactionsOnly=false){
 }
 
 function projectTask(task,part){
- return part?{...task,...part,split:true}:task;
+ return part?{...task,...part,effortByDay:part.effortByDay,split:true}:task;
 }
 function setProjects(names){
+ catalogDraft=null;
+ const resetOrder=pane==='overview'||el('taskOrder').value===defaultTaskOrder();
  selectedProjects=new Set(names);
+ if(resetOrder)el('taskOrder').value=defaultTaskOrder();
  renderProjectSelection();
  rawHistory=projectHistory();
  callsByTask.clear();
@@ -418,9 +481,9 @@ function setProjects(names){
   for(const v of values)select.add(new Option(v==='unset'?'Unrecorded':v,v));
   if(values.includes(prior))select.value=prior;
  }
- el('requestScope').textContent=inspection.requests
-  ?'This file includes available request excerpts for all tasks. Filters do not remove embedded data.'
-  :'Only flagged requests are embedded. Rebuild with dashboard --include-requests to search other excerpts.';
+ el('requestHelp').innerHTML=tipButton('request privacy',inspection.requests?
+  'This file includes available request excerpts for all tasks. Filters do not remove embedded data.':
+  'Only flagged requests are embedded. Rebuild with dashboard --include-requests to search other excerpts.');
 }
 function changeProjects(names){
  setProjects(names);
@@ -450,7 +513,7 @@ function selectedTasks(){
 }
 function mergeProjectParts(task,parts){
  const combined={...task,split:true,whole:false,flag:parts.some(p=>p.flag),
-  days:{},pricesByDay:{},mainByDay:{},gaps:{},alternatives:{}};
+  days:{},pricesByDay:{},mainByDay:{},gaps:{},alternatives:{},effortByDay:{}};
  for(const part of parts){
   for(const [day,usage] of Object.entries(part.days)){
    add(combined.days[day]??=zero(),usage);
@@ -460,6 +523,7 @@ function mergeProjectParts(task,parts){
    const prices=part.pricesByDay[day];
    const daily=combined.pricesByDay[day]??=prices.map(()=>null);
    prices.forEach((v,i)=>{if(v!==null)daily[i]=(daily[i]??0)+v});
+   if(part.effortByDay?.[day])add(combined.effortByDay[day]??=[0,0],part.effortByDay[day]);
    const models=part.alternatives[day];
    if(models){
     const costs=combined.alternatives[day]??=models.map(()=>0);
@@ -504,7 +568,8 @@ function projectMonths(selected){
   const all=bucket(),types=Object.create(null);
   for(const [task,days] of byMonth.get(start.slice(0,7))||[]){
    const spend=new Spend(task),usage=zero();
-   for(const day of days)if(day<=end){spend.addDay(task,day);add(usage,task.days[day])}
+   // Reproduce the saved monthly review's fixed-usage comparison.
+   for(const day of days)if(day<=end){spend.addDay(task,day,false);add(usage,task.days[day])}
    if(!spend.calls)continue;
    const kind=task.unattributed?'unattributed':reviewSettings.classes.includes(task.c)?task.c:'unknown';
    for(const group of [all,types[kind]??=bucket()]){

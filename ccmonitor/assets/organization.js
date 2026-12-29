@@ -8,8 +8,29 @@ const directoryLabel=name=>directoryLabels.get(name)||name;
 const projectMode=el('projectMode');
 const directoryStatus=name=>projectViews.get(name)?.info?.status||'unverified';
 const directoryKind=name=>({historical:'Historical',unverified:'Unverified',git:'Git'})[directoryStatus(name)]||'Unverified';
+// Keep short forms stable across selections, even when the other project
+// with a similar name is filtered out. The picker uses full names.
+const compactLabels=new Map();
+function projectName(label){
+ const compact=compactLabels.get(label);
+ if(!compact||compact===label)return escapeText(label);
+ return '<span class="long-name" title="'+escapeText(label)+'"><span class="full-name">'+escapeText(label)+
+  '</span><span aria-hidden="true">'+escapeText(compact)+'</span></span>';
+}
+function projectSelection(){
+ return new Set(selectedProjects.size?selectedProjects:projectNames);
+}
+function checkSelection(box,draft){
+ box.checked=draft.size>0&&draft.size===projectNames.length;
+ box.indeterminate=draft.size>0&&!box.checked;
+ box.disabled=!projectNames.length;
+}
 function selectedMembers(group){
  return selectedProjects.size?group.members.filter(name=>selectedProjects.has(name)):group.members;
+}
+function oneProject(){
+ // A repository can include several directories. Count selections even on quiet days.
+ return new Set(Array.from(selectedProjects,name=>clusterFor.get(name))).size===1;
 }
 function selectionLabels(){
  const selections=[],seen=new Set();
@@ -54,6 +75,26 @@ function selectionLabels(){
  }
  distinguish(repos);
  distinguish(trees);
+ function abbreviate(labels){
+  compactLabels.clear();
+  const seen=new Set(),shared=new Set();
+  for(const label of new Set([...labels.values(),...directoryLabels.values()])){
+   const chars=Array.from(label);
+   const short=chars.length<=28?label:chars.slice(0,8).join('')+'…'+chars.slice(-13).join('');
+   if(seen.has(short))shared.add(short);
+   seen.add(short);
+   compactLabels.set(label,short);
+  }
+  // Common service suffixes can hide a region or environment. Give more
+  // space to the prefix first, then number any remaining collisions.
+  if(!shared.size)return;
+  for(const [label,short] of compactLabels){
+   if(label===short||!shared.has(short))continue;
+   const chars=Array.from(label);
+   compactLabels.set(label,chars.slice(0,14).join('')+'…'+chars.slice(-7).join(''));
+  }
+  distinguish(compactLabels);
+ }
  if(local)try{
   stored=localStorage.getItem(key);
   const data=JSON.parse(stored??'{"mode":"repository","links":[]}');
@@ -122,6 +163,7 @@ function selectionLabels(){
   }
   distinguish(directoryLabels);
   distinguish(labels);
+  abbreviate(labels);
   for(const [id,group] of projectClusters){
    group.label=labels.get(id);
    if(group.manual)group.kind=group.kind==='Git'?'Git + manual':'Manual';
@@ -201,12 +243,21 @@ function selectionLabels(){
   mappings.set(directory.value,to);
   refresh('Mapping saved. Repository view uses this assignment. Your current selection is unchanged.');
  };
- projectMode.onchange=el('trendGrouping').onchange=e=>{
+ // Preview a grouping inside the picker without writing a preference or
+ // changing the underlying selection. Only Apply commits this choice.
+ projectMode.onchange=()=>{build();drawProjectOptions()};
+ finishProjectGrouping=apply=>{
+  if(!apply)projectMode.value=originalGrouping;
+  else persist();
+  build();
+ };
+ el('trendGrouping').onchange=e=>{
   projectMode.value=e.target.value;
   refresh('');
  };
  el('manageProjects').onclick=()=>{
-  closeProjects();showPane('settings');el('mappingTitle').focus();el('projectMappings').scrollIntoView({block:'center'});
+  closeProjects();showPane('settings');el('mappingOptions').open=true;
+  el('mappingTitle').focus();el('projectMappings').scrollIntoView({block:'center'});
  };
  build();
 })();

@@ -1,14 +1,142 @@
 // Real checkout, linked worktree, nested repository and recorded missing paths.
 const assert = require('node:assert/strict');
+const {openSection} = require('./dashboard-appearance.cjs');
 const {execFileSync} = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const {pathToFileURL} = require('node:url');
 
+async function checkCatalogPicker(page) {
+  const desktop={width:1280,height:800}, phone={width:360,height:800};
+  const click = id=>page.click('#'+id);
+  const text = id=>page.innerText('#'+id);
+  const choose = name=>page.locator('#projectMenu').getByRole('checkbox',{name,exact:true}).check();
+  await page.setViewportSize(desktop);
+  await click('viewProjects');
+  const tableApply=await page.locator('#applySelection').boundingBox();
+  await click('refineProjects');
+  await click('clearProjects');
+  await choose('atlas');
+  assert.ok(await page.locator('#projectMenu').evaluate(d=>d.matches(':modal')));
+  assert.ok(await page.isHidden('#applySelection'));
+  assert.equal(await page.getByRole('button',{name:'Apply',exact:true}).count(),1);
+  // A click at the original table action and a focus attempt cannot submit
+  // the old selection or dismiss the pending change.
+  await page.mouse.click(tableApply.x+tableApply.width/2,tableApply.y+tableApply.height/2);
+  await page.focus('#applySelection');
+  assert.ok(await page.locator('#projectMenu').evaluate(d=>d.contains(document.activeElement)));
+  for(const size of [phone,desktop]){
+    await page.setViewportSize(size);
+    assert.match(await text('projectCount'),/1 project · 6 directories selected/);
+    assert.ok(await page.isHidden('#cancelSelection'));
+  }
+  await page.press('#projectDone','Enter');
+  assert.equal(await text('projectValue'),'atlas');
+  await click('back');
+  assert.match(await text('metrics'),/\$2\.40[\s\S]*6 calls[\s\S]*\$1\.20/);
+
+  // Closing the picker must preserve an uncommitted change to the table.
+  await click('viewProjects');
+  await page.getByRole('checkbox',{name:'plugin',exact:true}).check();
+  for(const escape of [false,true]){
+    await click('refineProjects');
+    await click('clearProjects');
+    await page.selectOption('#projectMode','directory');
+    if(escape)await page.press('#projectSearch','Escape');
+    else await click('projectCancel');
+    assert.equal(await page.inputValue('#projectMode'),'repository');
+    assert.equal(await text('catalogCount'),'Pending selection · 2 projects · 7 directories');
+    assert.equal(await text('projectValue'),'atlas');
+  }
+
+  await click('refineProjects');
+  await click('clearProjects');
+  await page.click('[aria-label="Directories in atlas"]');
+  await choose('atlas › one › api');
+  await choose('atlas › two › api');
+  const scope='1 project · 2 of 6 directories';
+  assert.equal(await text('projectCount'),scope+' selected');
+  await click('projectDone');
+  assert.equal(await text('projectValue'),scope);
+  assert.equal(await text('catalogCount'),scope+' selected');
+  const selected=page.locator('#catalogRows .catalog-partial');
+  const full=page.locator('#catalogRows .catalog-whole');
+  assert.match(await selected.innerText(),/2 of 6 directories selected[\s\S]*\$0\.80[\s\S]*\$0\.40/);
+  assert.match(await full.innerText(),/Full group for comparison[\s\S]*\$2\.40[\s\S]*\$1\.20/);
+  assert.equal(await selected.locator('button').getAttribute('aria-description'),'2 of 6 directories selected');
+  await page.setViewportSize(phone);
+  await page.selectOption('#reportMode','subscription');
+  assert.equal(await selected.locator('.project-calls').innerText(),'2 calls');
+  assert.equal(await selected.locator('.project-saving').innerText(),'$0.40');
+  assert.equal(await full.locator('.project-calls').innerText(),'6 calls');
+  assert.match(await text('catalogNote'),/potential API savings for full groups/);
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  await selected.locator('input').click();
+  assert.equal(await full.count(),0);
+  assert.equal(await text('catalogCount'),'Pending selection · 1 project · 6 directories');
+  await page.press('#applySelection','Escape');
+  assert.ok(await page.locator('#catalogAll:focus').count());
+  assert.equal(await text('catalogCount'),scope+' selected');
+  await page.selectOption('#reportMode','api');
+  await selected.locator('button').click();
+  assert.equal(await text('projectValue'),scope);
+  assert.match(await text('metrics'),/\$0\.80[\s\S]*2 calls[\s\S]*\$0\.40/);
+
+  // This historical folder is a separate project despite the shared prefix.
+  const catalog=page.locator('#catalogRows');
+  const gone=catalog.getByRole('checkbox',{name:'atlas › gone',exact:true});
+  const plugin=catalog.getByRole('checkbox',{name:'plugin',exact:true});
+  const combined='2 projects · 3 of 7 directories';
+  await click('viewProjects');
+  assert.equal(await gone.getAttribute('aria-description'),'Separate historical folder');
+  assert.equal(await catalog.getByRole('button',{name:'Open atlas › gone'}).getAttribute('aria-description'),
+    'Separate historical folder');
+  assert.equal(await catalog.locator('label').filter({hasText:'atlas › gone'}).locator('.catalog-history').innerText(),
+    'Separate historical folder');
+  assert.equal(await catalog.getByRole('checkbox',{name:'Python CLI',exact:true}).getAttribute('aria-description'),null);
+  await gone.check();
+  assert.equal(await text('projectValue'),scope);
+  assert.equal(await text('catalogCount'),'Pending selection · '+combined);
+  assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+  await click('cancelSelection');
+  assert.ok(await page.locator('#catalogAll:focus').count());
+  assert.ok(!await gone.isChecked());
+  assert.equal(await text('catalogCount'),scope+' selected');
+  await click('back');
+  assert.match(await text('metrics'),/\$0\.80[\s\S]*2 calls/);
+
+  await click('viewProjects');
+  await gone.check();
+  await click('applySelection');
+  assert.equal(await text('projectValue'),combined);
+  assert.match(await text('metrics'),/\$1\.20[\s\S]*3 calls[\s\S]*\$0\.60/);
+  await click('viewProjects');
+  assert.equal(await text('catalogCount'),combined+' selected');
+  // Replacing gone with plugin changes membership but keeps both counts.
+  await gone.uncheck();
+  await plugin.check();
+  assert.equal(await text('catalogCount'),'Pending selection · '+combined);
+  await plugin.uncheck();
+  await gone.check();
+  assert.equal(await text('catalogCount'),combined+' selected');
+  // Grouping changes the displayed counts, not which directories are applied.
+  for(const mode of ['directory','repository']){
+    await click('refineProjects');
+    await page.selectOption('#projectMode',mode);
+    await click('projectDone');
+    const summary=mode==='directory'?'3 directories':combined;
+    assert.equal(await text('projectValue'),summary);
+    assert.equal(await text('catalogCount'),summary+' selected');
+    assert.equal(await gone.getAttribute('aria-description'),mode==='directory'?null:'Separate historical folder');
+  }
+  await click('back');
+  await click('allProjects');
+}
+
 module.exports = async function checkRepositories(browser) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ccmonitor-repos-'));
-  const context = await browser.newContext({viewport:{width:360,height:800}});
+  const context = await browser.newContext({viewport:{width:360,height:800},hasTouch:true});
   try {
     execFileSync('python3', ['-B','-S','-c',
       'import sys; from tests.test_repositories import fixture, Path; fixture(Path(sys.argv[1]))',dir],
@@ -27,6 +155,42 @@ module.exports = async function checkRepositories(browser) {
     const counts = ()=>page.evaluate(()=>selectedCounts().totals);
     const row = name=>page.locator('#projectRows tr').filter({has:page.getByRole('button',{name,exact:true})});
     assert.equal(await page.inputValue('#projectMode'),'repository');
+    await checkCatalogPicker(page);
+    await page.setViewportSize({width:360,height:800});
+    await page.tap('#metrics .headline:last-child .help');
+    assert.match(await text('[role=tooltip]'), /1 task.*\$4\.00 to \$2\.00/);
+    await page.tap('#metrics .headline:last-child .help');
+    assert.ok(await page.isHidden('[role=tooltip]'));
+    assert.equal(await page.locator('#previewRows button').count(),3);
+    await click('#viewProjects');
+    assert.equal(await page.locator('#catalogRows button').count(),5);
+    assert.ok(await page.isChecked('#catalogAll'));
+    assert.doesNotMatch(await text('#catalogCount'),/Pending selection/);
+    await page.uncheck('#catalogAll');
+    assert.ok(await page.isDisabled('#applySelection'));
+    assert.equal(await text('#catalogCount'),'Pending selection · Choose at least one project');
+    await check('atlas');
+    await check('plugin');
+    assert.match(await text('#catalogCount'), /2 projects · 7 directories/);
+    await select('reportMode','subscription');
+    assert.match(await text('#catalogRows .project-columns'), /Tokens\s+Potential API savings/);
+    const atlas = page.locator('#catalogRows .project-line').filter({has:page.getByRole('checkbox',{name:'atlas',exact:true})});
+    assert.equal(await atlas.locator('.project-saving').innerText(),'$1.20');
+    assert.equal(await atlas.locator('.project-calls').innerText(),'6 calls');
+    assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+    await select('reportMode','api');
+    assert.match(await text('#catalogCount'), /2 projects · 7 directories/);
+    await click('#applySelection');
+    assert.equal((await counts()).active_tasks,1);
+    assert.equal((await counts()).calls,7);
+    assert.match(await text('#metrics'),/\$2\.80[\s\S]*\$1\.40/);
+    await page.locator('#previewRows .project-name').filter({hasText:'atlas'}).click();
+    assert.equal(await text('#previewRows .task-savings'),'$1.20');
+    await click('#viewProjectTasks');
+    assert.equal(await text('#explorerRows .task-savings'),'$1.20');
+    await click('#back');
+    await click('#allProjects');
+    await click('#activityTitle');
     await click('#openTrends');
     assert.equal(await page.locator('#projectRows tr').count(),5);
     assert.match(await row('atlas').innerText(),/1 task · 6 calls[\s\S]*\$2\.40[\s\S]*\$1\.20/);
@@ -50,20 +214,28 @@ module.exports = async function checkRepositories(browser) {
     assert.match(await text('#projectOptions'),/atlas › wip › test/);
     assert.match(await text('#projectOptions'),/atlas › two › api/);
     await page.fill('#projectSearch','dEv');
+    await click('#clearProjects');
     await check('atlas');
-    assert.equal((await counts()).calls,1);
+    assert.deepEqual(await counts(),original);
+    await click('#projectCancel');
+    assert.deepEqual(await counts(),original);
+    await click('#project');
+    await page.fill('#projectSearch','dEv');
     await click('#clearProjects');
     await click('#addProjects');
+    await click('#projectDone');
     assert.equal((await counts()).calls,1);
     assert.equal(await text('#projectValue'),'atlas › dev');
     assert.match(await row('atlas').innerText(),/1 of 6 directories/);
-    await page.fill('#projectSearch','');
+    await click('#project');
     await check('atlas');
+    await click('#projectDone');
     assert.equal((await counts()).calls,6);
     const whole = await counts();
     assert.equal(whole.active_tasks,1);
     assert.equal(whole.total_tokens,600000);
     assert.equal(await page.evaluate(()=>rawHistory.threads.flatMap(t=>t.events).filter(e=>e.kind==='compaction').length),1);
+    await click('#project');
     await click('#projectGroups summary');
     await page.fill('#projectGroupName','Research');
     await click('#saveProjectGroup');
@@ -86,26 +258,30 @@ module.exports = async function checkRepositories(browser) {
     await click('#assignProject');
     assert.match(await text('#assignedProjects'),/docs → Python CLI/);
     await page.reload();
-    await click('#trendsTab');
+    await openSection(page, '#trendsTab');
     assert.match(await row('Python CLI').innerText(),/Manual[\s\S]*2 calls/);
-    await click('#settingsTab');
+    await openSection(page, '#settingsTab');
+    await click('#mappingOptions > summary');
     await click('#assignedProjects button');
     await select('mappingDirectory',{label:'docs · Historical'});
     await select('mappingTarget',{label:'Git · atlas'});
     await click('#assignProject');
-    await click('#trendsTab');
+    await openSection(page, '#trendsTab');
     assert.match(await row('atlas').innerText(),/Git \+ manual[\s\S]*7 calls/);
     await click('#project');
     // An assigned directory retains its scan status inside a mixed repository.
     await select('projectStatus','mapped');
     assert.equal(await text('#projectMatches'),'1 project · 1 directory');
     assert.match(await text('[aria-label="Directories in atlas"]'),/1\/7/);
+    await click('#clearProjects');
     await check('atlas');
+    await click('#projectDone');
     assert.equal((await counts()).calls,1);
     assert.equal(await text('#projectValue'),'atlas › docs');
+    await click('#project');
     await select('projectStatus','unmapped');
     assert.equal(await text('#projectMatches'),'2 projects · 2 directories');
-    assert.equal(await text('#projectCount'),'1 selected · 1 hidden');
+    assert.equal(await text('#projectCount'),'1 project · 1 of 7 directories selected · 1 hidden');
     await select('projectStatus','historical');
     assert.equal(await text('#projectMatches'),'3 projects · 3 directories');
     await select('projectMode','directory');
@@ -115,25 +291,33 @@ module.exports = async function checkRepositories(browser) {
     await select('projectStatus','git');
     await page.fill('#projectSearch','atlas');
     await click('#addProjects');
-    assert.equal((await counts()).calls,7);
-    assert.equal(await text('#projectCount'),'7 selected · 1 hidden');
-    await page.getByRole('checkbox',{name:'atlas',exact:true}).uncheck();
     assert.equal((await counts()).calls,1);
+    assert.equal(await text('#projectCount'),'1 project · 7 directories selected · 1 hidden');
+    await click('#projectDone');
+    assert.equal((await counts()).calls,7);
+    await click('#project');
+    await select('projectStatus','git');
+    await page.fill('#projectSearch','atlas');
+    await page.getByRole('checkbox',{name:'atlas',exact:true}).uncheck();
+    await click('#projectDone');
+    assert.equal((await counts()).calls,1);
+    await click('#project');
     await click('#resetProjectFilters');
-    assert.equal(await text('#projectCount'),'1 selected');
+    assert.equal(await text('#projectCount'),'1 project · 1 of 7 directories selected');
     await click('#clearProjects');
     await click('#projectGroups summary');
     await select('savedProjectGroup','Research');
     await click('#applyProjectGroup');
+    await click('#projectDone');
     assert.deepEqual(await counts(),whole);
     assert.match(await row('atlas').innerText(),/6 of 7 directories/);
     await click('#allProjects');
-    await click('#settingsTab');
+    await openSection(page, '#settingsTab');
     await select('mappingDirectory',{label:'gone · Historical'});
     await select('mappingTarget','new');
     await page.fill('#newRepoName','Local <em>label</em>');
     await click('#assignProject');
-    await click('#trendsTab');
+    await openSection(page, '#trendsTab');
     assert.match(await text('#projectRows'),/Local <em>label<\/em>/);
     assert.equal(await page.locator('#projectRows em').count(),0);
     assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
@@ -144,15 +328,27 @@ module.exports = async function checkRepositories(browser) {
     await click('#project');
     await select('projectMode','repository');
     assert.doesNotMatch(await text('#projectOptions'),/atlas|Python CLI|Local <em>|wip/);
+    await click('#clearProjects');
+    await click('[aria-label="Directories in Repository 1"]');
+    const directories=page.locator('#projectOptions .project-member:not([hidden]) input');
+    await directories.nth(0).check();
+    await directories.nth(1).check();
+    await click('#projectDone');
+    await click('#viewProjects');
+    assert.match(await text('#projectValue'),/1 project · 2 of \d+ directories/);
+    assert.doesNotMatch(await text('#projectList'),/atlas|Python CLI|Local <em>|wip/);
+    await click('#refineProjects');
     await click('#manageProjects');
     assert.doesNotMatch(await text('#projectMappings'),/atlas|Python CLI|Local <em>|wip/);
     await page.addInitScript(()=>Object.defineProperty(window,'localStorage',{get(){throw Error('blocked')}}));
     await page.reload();
-    await click('#settingsTab');
+    await openSection(page, '#settingsTab');
+    await click('#mappingOptions > summary');
     assert.match(await text('#mappingStatus'),/this tab only/);
+    assert.equal(await page.inputValue('#projectMode'),'repository');
     await select('mappingTarget',{label:'Git · Repository 1'});
     await click('#assignProject');
-    await click('#trendsTab');
+    await openSection(page, '#trendsTab');
     assert.match(await row('Repository 1').innerText(),/7 calls/);
     assert.deepEqual(errors,[]);
   } finally {
