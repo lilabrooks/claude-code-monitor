@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.2.1](https://github.com/lilabrooks/claude-code-monitor/releases/tag/v0.2.1) · 2026-12-29
+
+- When `ccmonitor report` finds no matching calls, it shows the active filters, explains
+  that no dashboard was written and suggests how to check the date range or transcript
+  folder. Any existing dashboard stays untouched.
+- After `report --open` requests a browser launch, the CLI shows the saved dashboard path
+  as a fallback. If the launch fails, the warning includes the path to open manually.
+- The [first dashboard instructions](README.md#use-your-own-sessions) now cover older
+  sessions and how to open a saved report.
+
 ## [0.2.0](https://github.com/lilabrooks/claude-code-monitor/releases/tag/v0.2.0) · 2026-12-29
 
 The first GitHub release of Claude Code Monitor helps you find a promising task, try a

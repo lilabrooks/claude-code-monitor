@@ -38,6 +38,18 @@ def _date(s: str) -> datetime:
     return d if d.tzinfo else d.astimezone()
 
 
+class _DateFilter(argparse.Action):
+    """Keep the user's spelling (such as 30d) for a usable retry hint."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        try:
+            value = _date(values)
+        except (ValueError, OverflowError) as exc:
+            raise argparse.ArgumentError(self, "expected an ISO date/time or a duration such as 30d") from exc
+        setattr(namespace, self.dest, value)
+        setattr(namespace, self.dest + "_text", values)
+
+
 def _nonneg(s: str) -> int:
     v = int(s)
     if v < 0:
@@ -60,8 +72,8 @@ def _args(argv, command=""):
         if command == "compare":
             ap.add_argument("--days", type=int, default=7, help="days in each period (default 7)")
     else:
-        ap.add_argument("--since", type=_date, help="ISO date/time or Nd (e.g. 30d)")
-        ap.add_argument("--until", type=_date)
+        ap.add_argument("--since", action=_DateFilter, help="ISO date/time or Nd (e.g. 30d)")
+        ap.add_argument("--until", action=_DateFilter)
     ap.add_argument("--project", help="a directory and everything under it, matched on whole path components "
                     "per record: /abs/path or ~/path from the root; a bare name or relative path (my-repo, "
                     "code/my-repo) anywhere in the path, and refused if it selects more than one directory")
@@ -101,6 +113,30 @@ def _args(argv, command=""):
     if args.aggregate_only and (args.dry_run or args.include_requests or args.include_project_names):
         ap.error("--aggregate-only cannot include private details or a classifier dry run")
     return args
+
+
+def _empty_report_message(args, raw):
+    filters = []
+    if args.since:
+        filters.append(f"--since {args.since_text}")
+    if args.until:
+        filters.append(f"--until {args.until_text}")
+    if args.project is not None:
+        filters.append(f"--project {args.project!r}")
+    if args.entrypoint is not None:
+        filters.append(f"--entrypoint {args.entrypoint!r}")
+    scope = f" ({' '.join(filters)})" if filters else ""
+    lines = [f"No API calls matched{scope}. No dashboard was written."]
+    if raw.calls:
+        if args.since and not args.until:
+            lines.append(f"For older sessions, remove --since {args.since_text} or choose an earlier start date.")
+        elif args.until:
+            lines.append("Widen the date range or remove the date filters.")
+        if args.project is not None or args.entrypoint is not None:
+            lines.append("Check the selected project or entrypoint.")
+    folder = "~/.claude/projects" if args.projects_dir == DEFAULT_PROJECTS_DIR else args.projects_dir
+    lines.append(f"Check for Claude Code transcripts in {folder} or use --projects-dir to specify another folder.")
+    return "\n".join(lines)
 
 
 def _review_scopes(args, root, cwds):
@@ -179,7 +215,7 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         return 0
     if not ds.calls:
-        print("No API calls matched.", file=sys.stderr)
+        print(_empty_report_message(a, raw) if command == "report" else "No API calls matched.", file=sys.stderr)
         return 1
 
     overrides, clf_info = None, {"classifier": "heuristic"}
