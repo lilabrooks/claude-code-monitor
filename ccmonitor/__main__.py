@@ -22,7 +22,7 @@ import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
-from . import llm_classify, reporting, repositories
+from . import __version__, llm_classify, reporting, repositories
 from .analyze import Analyzer, filter_dataset, rebuild_bound
 from .classify import fit_report
 from .config import BACKENDS, add_config_options, load_config
@@ -50,6 +50,8 @@ def _args(argv, command=""):
     description = "Read a local usage summary without running a classifier or writing reports." if quick else __doc__
     ap = argparse.ArgumentParser(prog=("ccmonitor " + command).rstrip(), description=description,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+    if not command:
+        ap.add_argument("--version", action="version", version=f"ccmonitor {__version__}")
     ap.set_defaults(command=command, aggregate_only=False, since=None, until=None)
     add_config_options(ap)
     ap.add_argument("--projects-dir", type=Path, default=DEFAULT_PROJECTS_DIR)

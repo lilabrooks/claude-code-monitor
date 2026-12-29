@@ -1,0 +1,43 @@
+# Changelog
+
+## [0.2.0](https://github.com/lilabrooks/claude-code-monitor/releases/tag/v0.2.0) · 2026-12-29
+
+The first GitHub release of Claude Code Monitor helps you find a promising task, try a
+different model or reasoning effort, and record whether the change worked.
+
+### Dashboard
+
+- Explore seven sections in a GNOME-inspired layout with system, light and dark themes.
+  Use the sidebar, keyboard navigation and contextual help on desktop or mobile.
+- Compare projects, worktrees and directories. See which directories are selected and
+  how their totals compare with the full group before applying changes.
+- Open a project to see tasks ranked by potential savings, with the models and effort
+  levels used and recommended for each task.
+- Distinguish pending savings from historical estimates after a review. Record a trial
+  and link follow-up work to see whether the new approach met your needs.
+
+### Estimates and diagnostics
+
+- Subscription mode shows token use alongside potential savings at API rates.
+  These estimates cannot predict your subscription bill or remaining quota.
+- When enough comparable earlier sessions exist, estimates include the potential
+  reduction in output tokens from lowering effort. Task details separate that
+  estimate from the model price difference.
+- See the selected dates for partial months, inspect cache writes ranked by tokens
+  and follow individual calls into context history.
+
+### Installation and testing
+
+- Install the [Python wheel](README.md#install-the-cli) with Python 3.11 or newer.
+  Run `ccmonitor --version` to check the installed version.
+- CI tests the installed dashboard in Chromium, Firefox and WebKit on dashboard changes.
+  Synthetic reports cover sparse history, shared tasks, similar project names and pagination.
+  Chromium also checks contrast, accessible names and keyboard navigation.
+
+### Updating an existing report
+
+Use **Recommendations → My reviews → Export reviews** to back up saved decisions.
+Rebuild the dashboard from a compatible report directory with
+`ccmonitor dashboard --from out/local`, substituting your report path.
+Reopen the same HTML path in the same browser profile to retain local reviews.
+Older reports that lack call ownership need a fresh scan.

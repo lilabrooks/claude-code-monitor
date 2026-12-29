@@ -1,11 +1,12 @@
 # Configuring Claude Code Monitor
 
-The [demo](../README.md#try-the-demo) runs from the checkout. For the `ccmonitor` command on your path, install into a virtual environment. From the repository root on macOS or Linux, run:
+The [demo](../README.md#try-the-demo) runs from the checkout. You can [install the release wheel](../README.md#install-the-cli) or install from source. For a source install on macOS or Linux, run the following from the repository root.
 
 ```sh
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install .
+ccmonitor --version
 ccmonitor --help
 ```
 
