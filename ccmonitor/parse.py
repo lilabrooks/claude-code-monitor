@@ -74,6 +74,8 @@ class Call:
     ttl_known: bool = True
     cwd: str | None = None  # raw cwd of the record; None = unknown (never matches --project)
     uuid: str | None = None  # record uuid of the response's first line, for ancestry
+    speed: str = ""  # explicit usage.speed only
+    unknown_write_tokens: int = 0  # subset of usage.cache_write_5m priced by assumption
 
 
 @dataclass
@@ -86,6 +88,7 @@ class ToolResult:
     chars: int
     is_error: bool
     cwd: str | None = None
+    is_sidechain: bool = False
 
 
 @dataclass
@@ -279,16 +282,19 @@ def call_key(msg_id, request_id, session_id, chain, record_uuid) -> tuple:
     return (None, None, chain, record_uuid)
 
 
-def _usage(u: dict) -> tuple[Usage, bool]:
+def _usage(u: dict) -> tuple[Usage, bool, int]:
     cc = u.get("cache_creation")
-    if isinstance(cc, dict):
-        cw5 = cc.get("ephemeral_5m_input_tokens") or 0
-        cw1 = cc.get("ephemeral_1h_input_tokens") or 0
-        ttl_known = True
-    else:
-        cw5, cw1, ttl_known = u.get("cache_creation_input_tokens") or 0, 0, False
-    return Usage(input=u.get("input_tokens") or 0, cache_write_5m=cw5, cache_write_1h=cw1,
-                 cache_read=u.get("cache_read_input_tokens") or 0, output=u.get("output_tokens") or 0), ttl_known
+    split = cc if isinstance(cc, dict) else {}
+    cw5 = split.get("ephemeral_5m_input_tokens") or 0
+    cw1 = split.get("ephemeral_1h_input_tokens") or 0
+    # Old records may have only a total, or an empty duration breakdown.
+    # Use the five-minute price for unallocated tokens, flag the split as uncertain.
+    unallocated = max(0, (u.get("cache_creation_input_tokens") or 0) - cw5 - cw1)
+    cw5 += unallocated
+    ttl_known = bool(split) and not unallocated
+    usage = Usage(input=u.get("input_tokens") or 0, cache_write_5m=cw5, cache_write_1h=cw1,
+                  cache_read=u.get("cache_read_input_tokens") or 0, output=u.get("output_tokens") or 0)
+    return usage, ttl_known, unallocated
 
 
 @dataclass(frozen=True)
@@ -773,7 +779,7 @@ def load(projects_dir: Path = DEFAULT_PROJECTS_DIR) -> Dataset:
                     if not isinstance(u, dict) or m.get("model") == "<synthetic>" or ts is None:
                         continue
                     key = call_key(m.get("id"), d.get("requestId"), sid, chain, d.get("uuid"))
-                    usage, ttl_known = _usage(u)
+                    usage, ttl_known, unknown_write_tokens = _usage(u)
                     c = calls.get(key)
                     if c is None:
                         c = calls[key] = Call(
@@ -782,9 +788,15 @@ def load(projects_dir: Path = DEFAULT_PROJECTS_DIR) -> Dataset:
                             model=normalize_model(m.get("model")), usage=usage,
                             effort=d.get("effort"), git_branch=d.get("gitBranch"),
                             entrypoint=d.get("entrypoint"), ttl_known=ttl_known, cwd=cwd, uuid=d.get("uuid"),
+                            unknown_write_tokens=unknown_write_tokens,
                         )
                     elif usage.output >= c.usage.output:
                         c.usage, c.ttl_known = usage, ttl_known  # later line = final figures
+                        c.unknown_write_tokens = unknown_write_tokens
+                    # A later fragment can omit the marker. Never silently quote a
+                    # standard price if any part of this response reported fast.
+                    if u.get("speed") in ("standard", "fast") and c.speed != "fast":
+                        c.speed = u["speed"]
                     if usage.output >= c.usage.output:
                         c.thinking_tokens = (u.get("output_tokens_details") or {}).get("thinking_tokens") or 0
                         c.web_search_requests = (u.get("server_tool_use") or {}).get("web_search_requests") or 0
@@ -817,7 +829,7 @@ def load(projects_dir: Path = DEFAULT_PROJECTS_DIR) -> Dataset:
                                     ts=ts, chain=chain, session_id=sid, project=project,
                                     tool=tool_names.get(b.get("tool_use_id"), "?"),
                                     chars=_result_chars(b.get("content")),
-                                    is_error=bool(b.get("is_error")), cwd=cwd,
+                                    is_error=bool(b.get("is_error")), cwd=cwd, is_sidechain=bool(d.get("isSidechain")),
                                 ))
                     if not is_sub and _is_interrupt(d):  # bounds the context of prompts without links
                         events.append(Event(ts, chain, sid, "interrupt", {}, cwd))
@@ -839,7 +851,7 @@ def load(projects_dir: Path = DEFAULT_PROJECTS_DIR) -> Dataset:
                         events.append(Event(ts, chain, sid, "compact", d.get("compactMetadata") or {}, cwd,
                                             is_sidechain=bool(d.get("isSidechain")), record_uuid=d.get("uuid")))
                     elif st == "api_error":
-                        events.append(Event(ts, chain, sid, "api_error", {}, cwd))
+                        events.append(Event(ts, chain, sid, "api_error", {}, cwd, is_sidechain=bool(d.get("isSidechain"))))
 
     events, alias = _settle_queued(events, links, rec_ts)
     merged: dict = defaultdict(set)  # chain -> queued copies merged into their mirror

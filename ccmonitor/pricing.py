@@ -36,10 +36,10 @@ def normalize_model(raw: str | None) -> ModelId:
     s = (raw or "").strip()
     if not s:
         return ModelId(raw or "", "unknown", "none")
+    endpoint = "regional" if s.startswith("arn:aws-us-gov:") else "none"
     if s.startswith("arn:"):
         s = s.rsplit("/", 1)[-1]
     s = s.lower()
-    endpoint = "none"
     for p in _GLOBAL_PREFIXES:
         if s.startswith(p):
             s, endpoint = s[len(p):], "global"
@@ -136,12 +136,36 @@ class PriceBook:
             "cache_read": m.get("cache_read", inp * d["cache_read_multiplier"]),
         }
 
-    def cost(self, mid: ModelId, u: Usage) -> dict | None:
-        """Dollar cost split by token type, or None if the model is unpriced."""
+    def _multiplier(self, mid: ModelId, speed: str) -> tuple[float | None, str]:
+        if speed == "fast":
+            # Speed is observable, but the provider and its fast rate aren't.
+            return None, "fast rate unavailable"
+        premium = self.endpoint_mult.get("regional_claude_4_5_plus")
+        # A saved or negotiated 'regional' multiplier always takes precedence.
+        if mid.endpoint != "regional" or "regional" in self.endpoint_mult or premium is None:
+            return self.endpoint_mult.get(mid.endpoint, 1.0), ""
+        raw = mid.raw.strip().lower()
+        if raw.startswith("arn:aws-us-gov:") or raw.rsplit("/", 1)[-1].startswith("us-gov."):
+            return None, "GovCloud rate unavailable"
+        version = re.fullmatch(r"claude-[a-z]+-(\d{1,3})(?:-(\d{1,3}))?", mid.canonical)
+        if not version or (int(version[1]), int(version[2] or 0)) < (4, 5):
+            return None, "regional rate unavailable"
+        return premium, ""
+
+    def unpriced_label(self, mid: ModelId, *, speed: str = "") -> str:
+        """Identify exclusions by canonical model and, if applicable, rate type."""
+        _, reason = self._multiplier(mid, speed)
+        return f"{mid.canonical} ({reason})" if reason else mid.canonical
+
+    def cost(self, mid: ModelId, u: Usage, *, speed: str = "") -> dict | None:
+        """Dollar cost split by token type, or None if the applicable rate is unknown."""
         r = self.rates(mid.canonical, u.context)
         if r is None:
             return None
-        k = self.endpoint_mult.get(mid.endpoint, 1.0) / 1_000_000
+        multiplier, _ = self._multiplier(mid, speed)
+        if multiplier is None:
+            return None
+        k = multiplier / 1_000_000
         parts = {
             "input": u.input * r["input"] * k,
             "cache_write_5m": u.cache_write_5m * r["cache_write_5m"] * k,

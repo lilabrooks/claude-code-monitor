@@ -29,4 +29,7 @@ include-package-data = false
 version = {attr = "ccmonitor.__version__"}
 
 [tool.setuptools.package-data]
-ccmonitor = ["assets/dashboard.html", "assets/pricing.json"]
+ccmonitor = [
+    "assets/dashboard.html", "assets/inspection.js", "assets/reviews.js", "assets/trends.js",
+    "assets/navigation.js", "assets/projects.js", "assets/organization.js", "assets/settings.js", "assets/pricing.json",
+]

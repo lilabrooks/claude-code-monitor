@@ -62,6 +62,26 @@ class MonthComparisonTests(unittest.TestCase):
         self.assertEqual(list(reviews["2025-01"]["current"]["types"]), ["unknown"])
         self.assertNotIn("private", json.dumps(reviews))
 
+    def test_partial_trials_never_mix_calls_or_choose_scope_day_by_day(self):
+        mixed = task("chore", {"2025-01-01": [None, None, None],
+                               "2025-01-02": [100, None, None],
+                               "2025-01-03": [50, 20, 40],
+                               "2025-01-04": [80, 45, 10]}, flagged=True)
+        totals = monthly_reviews([mixed], {})["2025-01"]["current"]["totals"]
+        self.assertEqual((totals["unpriced"], totals["unpriced_trials"]), (1, 2))
+        self.assertEqual(totals["cost"], 230 / 1e9)
+        self.assertEqual(totals["savings"], (130 - max(20 + 45, 40 + 10)) / 1e9)
+
+    def test_no_comparable_flagged_calls_is_distinct_from_zero_savings(self):
+        unpriced = task("chore", {"2025-01-01": [80, None]}, flagged=True)
+        unchanged = task("analysis", {"2025-01-02": [20]})
+        totals = monthly_reviews([unpriced, unchanged], {})["2025-01"]["current"]["totals"]
+        self.assertEqual(totals["cost"], 100 / 1e9)
+        self.assertIsNone(totals["savings"])
+        free = task("chore", {"2025-01-03": [0, 0]}, flagged=True)
+        with_free = monthly_reviews([unpriced, unchanged, free], {})["2025-01"]["current"]["totals"]
+        self.assertEqual(with_free["savings"], 0)
+
 
 class MonthNarrativeTests(unittest.TestCase):
     def setUp(self):

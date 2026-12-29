@@ -10,7 +10,7 @@ TOKEN_COLUMNS = ("input", "cache_write_5m", "cache_write_1h", "cache_read", "out
 
 def _fields():
     return dict.fromkeys(("tasks", "calls", *TOKEN_COLUMNS, "cost", "savings", "flagged",
-                          "unpriced", "unpriced_trials"), 0)
+                          "unpriced", "unpriced_trials", "trial_calls"), 0)
 
 
 def _timestamp(value):
@@ -29,25 +29,46 @@ def _period(task_days, start, end, since, until, known_window):
         if category not in POLICY and category != "unattributed":
             category = "unknown"
         group = types.setdefault(category, _fields())
-        prices = list(zip(*(task["pricesByDay"][day] for day in included)))
-        actual = None if None in prices[0] else sum(prices[0])
-        alternatives = [None if None in amounts else sum(amounts) for amounts in prices[1:]]
-        unknown_trial = task["flag"] and (actual is None or None in alternatives or not alternatives)
-        saving = actual - max(alternatives) if task["flag"] and not unknown_trial else 0
+        actual = matched = missing = main = excluded = 0
+        alternatives = []
+        for day in included:
+            recorded, *options = task["pricesByDay"][day]
+            calls = task["days"][day][0]
+            gap = task.get("gaps", {}).get(day, {})
+            missing += calls if recorded is None else sum(gap.get("recorded", {}).values())
+            actual += recorded or 0
+            if not task["flag"]:
+                continue
+            candidates = task["mainByDay"].get(day, 0) if "mainByDay" in task else calls
+            main += candidates
+            if recorded is None or not options or None in options:
+                excluded += candidates
+                continue
+            excluded += gap.get("excludedMain", 0)
+            matched += recorded - gap.get("excludedCost", 0)
+            if not alternatives:
+                alternatives = [0] * len(options)
+            for i, price in enumerate(options):
+                alternatives[i] += price
+        # Select a scope once per task, after summing the matched calls across days.
+        saving = matched - max(alternatives, default=0)
         usage = [sum(values) for values in zip(*(task["days"][day] for day in included))]
         for bucket in (group, totals):
             bucket["tasks"] += int(not task.get("unattributed"))
-            bucket["flagged"] += int(task["flag"])
-            bucket["unpriced"] += int(actual is None)
-            bucket["unpriced_trials"] += int(unknown_trial)
-            bucket["cost"] += actual or 0
+            bucket["flagged"] += int(task["flag"] and main > 0)
+            bucket["unpriced"] += missing
+            bucket["unpriced_trials"] += excluded
+            bucket["trial_calls"] += main
+            bucket["cost"] += actual
             bucket["savings"] += saving
             for name, count in zip(("calls", *TOKEN_COLUMNS), usage):
                 bucket[name] += count
     for bucket in (totals, *types.values()):
-        bucket["cost"] = None if not bucket["calls"] or bucket["unpriced"] else bucket["cost"] / 1e9
-        bucket["savings"] = (None if not bucket["calls"] or bucket["unpriced_trials"]
-                             else bucket["savings"] / 1e9)
+        main = bucket.pop("trial_calls")
+        priced = bucket["calls"] > bucket["unpriced"]
+        comparable = not main or main > bucket["unpriced_trials"]
+        bucket["cost"] = bucket["cost"] / 1e9 if priced else None
+        bucket["savings"] = bucket["savings"] / 1e9 if priced and comparable else None
     midnight = datetime.combine(start, time.min, timezone.utc)
     after = datetime.combine(end + timedelta(days=1), time.min, timezone.utc)
     clipped = not known_window or (since and since > midnight) or (until and until < after)

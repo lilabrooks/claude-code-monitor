@@ -18,8 +18,18 @@ realized savings. Suggest at most two specific trials supported by the flagged t
 is no priced opportunity or comparable baseline, say so. Use at most 160 words."""
 
 
+def _instructions(review):
+    if any(p["totals"]["unpriced"] or p["totals"]["unpriced_trials"]
+           for p in (review["current"], review["previous"])):
+        return INSTRUCTIONS + """
+Unpriced counts recorded calls excluded from cost. Unpriced_trials counts flagged main calls
+excluded from savings when either price is missing. Label affected dollar sums as partial.
+Avoid spend changes and per-task costs for incomplete pricing. Compare token counts instead."""
+    return INSTRUCTIONS
+
+
 def _key(review, model, region):
-    serialized = json.dumps([INSTRUCTIONS, review, model, region], sort_keys=True,
+    serialized = json.dumps([_instructions(review), review, model, region], sort_keys=True,
                             separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(serialized.encode()).hexdigest()
 
@@ -41,7 +51,7 @@ def _saved(path, review):
 def _generate(review, model, region):
     try:
         reply = bedrock_client(region).messages.create(
-            model=model, max_tokens=1500, system=INSTRUCTIONS,
+            model=model, max_tokens=1500, system=_instructions(review),
             messages=[{"role": "user", "content": json.dumps(review, sort_keys=True, allow_nan=False)}])
     except Exception as exc:
         raise RuntimeError(f"Bedrock monthly review failed ({type(exc).__name__}): {exc}") from exc

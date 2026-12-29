@@ -52,8 +52,7 @@ header{background:var(--forest)}header>div,main{max-width:1100px;padding-inline:
 header strong{font-size:19px}h1{font:500 clamp(40px,5.5vw,64px)/1.04 "Baskervville",Georgia,serif;letter-spacing:-.047em}
 .intro{align-items:end}.date-control{display:grid;gap:5px;font-size:13px;font-weight:600}
 .date-control select{border:1px solid var(--border);background:#fffefa;border-radius:8px;padding:6px 12px;min-height:38px;font-size:14px}
-.views{display:flex;gap:22px;border-bottom:1px solid var(--border);margin-bottom:20px}.views button,.return{background:transparent;border:0;font-weight:650;color:var(--muted)}
-.views button{border-bottom:3px solid transparent;border-radius:0;padding:10px 2px 8px}.views button[aria-pressed=true]{color:var(--forest);border-color:var(--green)}
+.return{background:transparent;border:0;font-weight:650;color:var(--muted)}
 .return{padding:5px 0;color:var(--green);min-height:38px}.details-menu{display:flex;flex-wrap:wrap;gap:8px;margin:4px 0 16px}
 .details-menu button{min-height:38px}.details-menu button[aria-pressed=true]{background:var(--forest);color:white;border-color:var(--forest)}
 .metrics{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px;margin-bottom:14px}
@@ -73,17 +72,561 @@ header strong{font-size:19px}h1{font:500 clamp(40px,5.5vw,64px)/1.04 "Baskervvil
 .narrative-card{margin:14px 0;padding:16px clamp(12px,2vw,22px);border:1px solid #b7d0c4;border-left:4px solid var(--green);border-radius:8px;background:#f4f8f2}
 .narrative-card:focus-visible{outline:2px solid var(--green);outline-offset:3px}
 .narrative-card code{display:block;margin:5px 0 12px;padding:7px 10px;border-radius:5px;background:#fffefa;overflow-wrap:anywhere;font-size:13px}
+#largestTask,#overviewAlert,#priceIncreases{display:block;min-height:44px;margin-top:8px;border-top:1px solid var(--border);width:100%}
+#overviewAlert,#priceIncreases{color:#8a4612}
 #openMonthlySummary{min-height:44px;margin-top:8px;color:var(--green);font-weight:650}
 .report-credit{margin-top:1rem;font-size:.8rem}
 .report-credit a{color:var(--teal)}
-</style></head><body><header><div><strong>Claude Code Monitor</strong></div></header>
-<main><div class="intro"><div><h1>Usage report</h1><p>Local usage report · UTC call dates</p></div>
-<label class="date-control">Report period<select id="period"><option value="all">All recorded months</option></select></label></div>
-<nav class="views" aria-label="Report view"><button id="summaryTab" aria-pressed="true" aria-controls="summary">Summary</button><button id="detailsTab" aria-pressed="false" aria-controls="details">Details</button></nav>
-<section id="summary" aria-label="Summary"><div class="metrics" id="metrics"></div><div class="summary-grid"><section class="panel"><h2>Spend over time</h2><div class="trend" id="trend"></div><p class="driver" id="driver"></p><button type="button" id="openMonthlySummary" aria-controls="monthlyReview">Monthly summary and recommendations →</button></section><section class="panel"><h2>Trials worth reviewing</h2><p class="panel-intro">Open the flagged tasks behind each same-usage estimate.</p><div id="opps"></div></section></div><section class="panel"><h2>Token use</h2><div class="token-bar" id="tokenBar" aria-hidden="true"></div><div class="breakdown" id="breakdown"></div></section></section>
-<section id="details" aria-label="Details" hidden><button class="return" id="back">← Back to summary</button>
-<nav class="details-menu" aria-label="Detail sections">
-<button data-pane="queue" aria-controls="review">Review queue</button><button data-pane="types" aria-controls="types">Task types</button><button data-pane="monthly" aria-controls="monthlyReview">Monthly review</button><button data-pane="history" aria-controls="contextHistory">Context history</button></nav>
+.investigate{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
+.investigate button,.jump-call,.task-link{color:var(--green);font-weight:600;font-size:13px}
+.investigate button:first-child{background:var(--forest);color:white}
+#explorerControls{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:10px 16px;border:0;padding:0 0 14px}
+#explorerControls label,#explorerControls input,#explorerControls select{min-width:0;max-width:100%;width:100%}
+#explorerControls details{grid-column:1/-1}
+#explorerControls summary,.diagnostic summary{cursor:pointer;color:var(--forest);font-weight:600;font-size:14px}
+.extra-filters{margin-top:10px;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(165px,100%),1fr));gap:10px}
+#explorerCount{margin:10px 0;font-weight:600;color:var(--forest)}
+#explorerRows small,.call-list small{display:block;font-size:12px;color:var(--muted)}
+#explorerRows td:first-child{white-space:normal;min-width:13em;max-width:34em;overflow-wrap:anywhere}
+#explorerRows .inspect,.jump-call,.task-link{padding:4px 0;text-align:left;border:none;background:transparent;overflow-wrap:anywhere}
+.jump-call:hover,.task-link:hover{text-decoration:underline}
+.diagnostic{border-top:1px solid var(--border);padding:12px 0}
+.diagnostic summary{padding-block:4px}
+.diagnostic summary span{float:right;color:var(--teal);font-variant-numeric:tabular-nums}
+.diagnostic p{font-size:13px;margin:6px 0;max-width:85ch}
+.diagnostic ol,.call-list{list-style:none;margin:8px 0;padding:0}
+.diagnostic li,.call-list li{display:flex;justify-content:space-between;align-items:center;gap:6px 12px;flex-wrap:wrap;padding:6px 10px;font-size:13px;background:#f4f8f5;border-bottom:1px solid white}
+.diagnostic li span,.call-list li span{overflow-wrap:anywhere}
+.diagnostic .task-link+.jump-call{margin-left:14px}
+#efficiencyStatus{margin-bottom:12px}
+#efficiencyCosts{margin:12px 0 18px}
+.cost-table td,.cost-table th{padding:7px 4px}
+.cost-table th:first-child{white-space:normal}
+.cost-table tbody th{font-size:13px;letter-spacing:normal;color:inherit;font-weight:500}
+.cost-table tfoot{font-weight:650;border-top:1px solid var(--border)}
+#detail{width:min(590px,95vw);overflow-wrap:anywhere;color:inherit}
+#detail .titlebar{position:sticky;top:-1px;background:white;padding:4px 0;z-index:1}
+#detail .cost-table{margin-top:7px}
+#detail .cost-est{font-size:16px}
+#detail .compare-detail{background:#f4f8f5;border-radius:8px;padding:10px 12px;margin-top:12px}
+#detail .compare-detail h3{margin-top:0}
+#detail .sub{margin:6px 0}
+#detail .taskid{margin-top:6px}
+#detail .config{min-width:0}
+.cost-table tfoot th{border-bottom:none}
+.review-badge{display:inline-block;border-radius:4px;padding:3px 6px;background:#e3f2ea;color:#145449;font-size:12px;font-weight:600;white-space:normal}
+.review-actions,.review-picker,.task-tabs{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:12px 0}
+.review-actions button,.task-tabs button,#myReviews button{font-size:13px;min-height:38px}
+.task-tabs button[aria-pressed=true],.review-actions .primary{background:var(--forest);border-color:var(--forest);color:white}
+.review-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(200px,100%),1fr));gap:12px;margin-top:12px}
+.review-fields label,.review-picker label{display:grid;gap:4px;font-weight:600;font-size:13px;color:#37554a;min-width:0}
+.review-fields select,.review-fields input,.review-picker select{min-width:0;width:100%;max-width:100%;font-size:14px;font-weight:400;border:1px solid #b6c6bf;border-radius:6px;background:white;min-height:38px;padding:6px}
+/* Long selected labels can widen the enclosing scroll area in WebKit. */
+#projectMenu select,.review-fields select{overflow:hidden;text-overflow:ellipsis}
+.review-fields .wide{grid-column:1/-1}
+.review-fields input:invalid:not(:placeholder-shown){border-color:#986223}
+#scenarioResults,#pairReport{background:#f4f8f5;padding:12px;border-radius:8px;margin:12px 0}
+#detail .review-table :is(th,td){padding:7px 4px;white-space:normal;overflow-wrap:anywhere}
+#detail .review-table tbody th{font-size:13px;font-weight:500;color:inherit}
+#detail .review-table tr.selected{background:#e1eee8}
+.review-table .metric-label{width:40%}
+.review-result{font-weight:650;color:var(--forest)}
+.review-picker{justify-content:space-between}
+#myReviews p{margin:6px 0}
+#myReviews .review-item{padding:16px 0;border-top:1px solid var(--border);overflow-wrap:anywhere}
+.review-item .task-link{font-size:15px!important}
+.review-item .review-badge{margin-left:8px}
+.review-message{font-size:13px;font-weight:600;color:#175a4f}
+#reviewStatus:not(:empty){background:#e3f2ea;border-radius:6px;padding:10px}
+.review-message:empty,.storage-warning:empty{display:none}
+.storage-warning{color:#81420c;font-size:13px}
+.review-actions input[type=file]{max-width:100%}
+@media(max-width:600px){
+ .task-tabs button{flex:auto;padding:5px 7px}
+ .review-actions button,.task-tabs button,.review-fields input,.review-fields select,.review-picker select,#myReviews button{min-height:44px}
+ #scenarioResults,#pairReport{padding:7px}
+}
+@media(max-width:600px){
+ #explorerControls{grid-template-columns:minmax(0,1fr)}
+ #explorerTable,#explorerRows{display:block}
+ #explorerTable thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+ #explorerRows tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));padding:10px 0;border-top:1px solid var(--border)}
+ #explorerRows td{padding:4px 0;border:0;text-align:left;white-space:normal}
+ #explorerRows td:first-child{grid-column:1/-1;min-width:0}
+ #explorerRows td[data-label]::before{content:attr(data-label);display:block;font-size:11px;color:var(--muted)}
+ #detail{padding:12px}
+ #detail .compare-detail{gap:7px;padding:9px}
+ #detail .compare-detail h3{font-size:14px}
+ .diagnostic summary span{display:block;float:none;margin:4px 0 0 15px}
+ .cost-table td,.cost-table th{padding:7px 2px;font-size:12px}
+ .diagnostic li,.call-list li{padding:8px}
+ .jump-call,.task-link,.investigate button,#explorerControls input{min-height:44px}
+}
+.report-settings,.trend-controls,.trend-range,.trend-heading,.limit-form{display:flex;gap:12px;align-items:end;flex-wrap:wrap;min-width:0}
+.report-settings{max-width:100%}
+.report-settings label,.trend-controls label,.limit-form label{display:grid;gap:4px;min-width:0;max-width:100%;font-size:13px;font-weight:600}
+.report-settings select,#trends :is(input,select){min-width:0;max-width:100%;padding:7px 9px;border:1px solid #b8c8c0;border-radius:7px;min-height:40px;background:#fffefa;font-size:14px}
+#modeNote{font-size:13px;color:var(--muted);margin-top:12px}
+.trend-heading{align-items:center;justify-content:space-between;margin-bottom:12px}
+.trend-range{gap:5px}
+#trends button{min-height:38px}
+#trends .trend-range button{padding-inline:10px;font-size:13px}
+#trends .sub{margin-block:8px;max-width:96ch}
+#trends{overflow-wrap:anywhere}
+#trends .metric strong{font-size:clamp(26px,3vw,36px)}
+#trends .metric small{font-size:13px}
+#trends .metric{padding:14px}
+#trends .metrics{margin:16px 0}
+#trends h3{margin:22px 0 5px;font-size:17px}
+#trends table :is(td,th){font-size:13px;padding:10px 7px;white-space:normal;vertical-align:top}
+#trends tbody th{letter-spacing:0;font-weight:600;color:var(--forest);text-transform:none}
+#trends tbody small{display:block;font-weight:400;font-size:12px;color:var(--muted)}
+#trends .task-link{min-height:0}
+#trends .meter{display:block;background:#e6ede6;margin-top:5px;height:6px;border-radius:3px;overflow:hidden}
+#trends .meter i{display:block;background:var(--green);height:100%}
+#trends .meter.cost i{background:#a07939}
+#trends .picked{background:#eef5f1}
+#trends .warning,.limit-alert{background:#fcf2de;color:#70460c}
+.limit-alert{border-radius:6px;padding:9px 12px;font-size:14px;margin:12px 0}
+.thresholds{border-block:1px solid var(--border);margin-block:16px;padding:12px 0;font-size:14px}
+.thresholds summary{cursor:pointer;color:var(--green);font-weight:600}
+.limit-form{margin:12px 0}
+.limit-form input{width:145px}
+#trends .trend-paging{display:flex;gap:10px;align-items:center}
+.trend-paging span{font-size:13px}
+#trends .columns{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:22px}
+#trends .track-cost{min-width:85px}
+.project-filter{width:clamp(180px,20vw,255px);min-width:0;position:relative;display:grid;gap:4px;font-size:13px;font-weight:600}
+#project{display:flex;align-items:center;gap:12px;justify-content:space-between;text-align:left;min-width:0;border:1px solid #b8c8c0;border-radius:7px;padding:7px 12px;min-height:40px;font-size:14px;font-weight:400;background:#fffefa}
+#projectValue{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#project:after{content:"";flex:none;width:6px;height:6px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:translateY(-2px) rotate(45deg)}
+#project[aria-expanded=true]:after{transform:translateY(2px) rotate(225deg)}
+#project.active{background:#eaf4eb;border-color:#43806b;color:var(--forest);font-weight:600}
+#projectMenu{position:absolute;z-index:5;inset:calc(100% + 6px) auto auto 0;margin:0;width:min(456px,50vw);max-height:max(320px,calc(100dvh - 196px));overflow:hidden;background:white;color:inherit;border:1px solid #b8c8c0;border-radius:12px;padding:0;box-shadow:0 10px 32px #10241e24}
+#projectMenu[open]{display:flex;flex-direction:column}
+.project-body{display:flex;flex-direction:column;min-height:0;overflow-y:auto;padding:12px 12px 0;overscroll-behavior:contain}
+.project-body>*{flex:none}
+#projectSearch{display:block;width:100%;border:1px solid #a6bdb5;border-radius:7px;padding:9px 10px;font-size:15px;font-weight:400;margin-top:9px}
+.project-actions{display:flex;align-items:center;justify-content:space-between;gap:6px;color:var(--muted);font-weight:500}
+.project-actions button,#projectScope button,#manageProjects{border:0;color:var(--green);font-weight:600;padding:6px;background:transparent}
+.project-actions button:enabled:hover,#projectScope button:hover,#manageProjects:hover{background:#eaf4eb}
+.project-actions button{flex:none;min-height:35px}
+#projectRefine{border-bottom:1px solid var(--border)}
+#projectActivity{display:flex;align-items:center;gap:7px;min-height:36px;font-weight:500;cursor:pointer}
+#projectActive{flex:none;width:17px;height:17px;accent-color:var(--green);margin:0}
+#resetProjectFilters{margin-left:auto}
+#projectCount{text-align:center}
+.project-footer{padding:9px 12px;flex:none;border-top:1px solid var(--border)}
+#projectOptions{flex:0 1 auto;min-height:88px;max-height:min(320px,38vh);overflow-y:auto;overscroll-behavior:contain;border-block:1px solid var(--border);padding-block:4px}
+#projectOptions label{display:flex;align-items:center;gap:10px;min-height:38px;cursor:pointer;font-weight:450;font-size:14px;overflow-wrap:anywhere;padding:7px 9px;border-radius:6px}
+#projectOptions input{width:17px;height:17px;flex:none;accent-color:var(--green);margin:0;cursor:pointer}
+#projectOptions label:has(:checked){background:#eaf4eb;color:var(--forest);font-weight:600}
+#projectOptions label:is(:hover,:focus-within){background:#e1eee9}
+#projectEmpty{padding:15px 8px;font-weight:400}
+#projectMenu .organize{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px}
+#projectMenu .organize select{background:white;color:var(--forest);width:100%;font-weight:400}
+#projectMenu #projectStatus.active{background:#eaf4eb;border-color:#43806b}
+#projectLookupNote,#projectStatusNote{font-size:12px;font-weight:400;margin:6px 0 0;overflow-wrap:anywhere}
+#projectOptions .project-row{display:flex;align-items:center;gap:3px}
+#projectOptions label{flex:1;min-width:0}
+#projectOptions .toggle-members{background:transparent;color:var(--green);font-weight:700;border:none;min-height:36px;padding:4px 7px;min-width:38px}
+#projectOptions .project-member{margin-left:48px;border-left:2px solid var(--border);padding-left:4px}
+#projectOptions .project-member label{font-size:13px}
+#projectOptions .project-kind{flex:none;max-width:32%;font-weight:450;font-size:11.5px;margin-right:6px;text-align:right;color:var(--muted)}
+#projectOptions .project-kind:before{content:"";display:inline-block;width:6px;height:6px;margin:0 5px 2px 0;background:#82908a;border-radius:50%}
+#projectOptions .git:before{background:#378067}
+#projectOptions .unverified:before{background:#b1771e}
+#projectMappings select{width:100%;max-width:100%;text-overflow:ellipsis}
+#projectMappings .settings-grid>*{min-width:0}
+#assignedProjects>div{display:flex;align-items:center;justify-content:space-between;gap:10px;border-top:1px solid var(--border);padding:8px 0;overflow-wrap:anywhere}
+#assignProject{color:white;background:var(--forest)}
+#mappingStatus{font-weight:600}
+#projectDone{background:var(--forest);color:white;padding:8px 16px}
+.project-tools{position:relative}
+#manageProjects{position:absolute;right:0;top:0;min-height:38px}
+#projectGroups summary{cursor:pointer;color:var(--green);min-height:38px;padding:10px 0;margin-right:110px}
+#projectGroups[open]{padding-bottom:8px}
+#projectGroups :is(select,input){width:100%;min-width:0;flex:1;background:white;border:1px solid #a6bdb5;border-radius:6px;padding:7px 6px;font-weight:400}
+#projectGroups .project-actions{margin-top:7px}
+#projectGroups p{font-size:12px;font-weight:400;margin-top:6px;overflow-wrap:anywhere}
+#projectGroups #projectGroupStatus{font-weight:600}
+#projectMenu:has(#projectGroups[open]) #projectOptions{max-height:min(180px,24vh)}
+#projectScope{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:-10px 0 16px}
+#projectScope .project-chip{display:flex;align-items:center;gap:9px;background:#e3eee9;color:var(--forest);border-radius:16px;padding:6px 11px;overflow-wrap:anywhere;max-width:100%;text-align:left}
+#projectScope .project-chip:hover{background:#d3e7de}
+#projectScope .project-chip:after{content:"×";font-size:16px;line-height:1}
+#allProjects{text-decoration:underline}
+#openTrends{color:var(--green);font-weight:600;min-height:44px;margin:8px 5px 0 0}
+@media(max-width:950px){#trends .columns{grid-template-columns:1fr;gap:0}}
+@media(max-width:720px){
+ .report-settings{width:100%;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px}
+ .report-settings :is(select,label){width:100%}
+ .project-filter{grid-column:1/-1;width:100%}
+ html:has(#projectMenu:modal){overflow:hidden}
+ #projectMenu{position:fixed;inset:auto 0 var(--project-bottom,0px);width:100%;max-width:100%;height:min(92dvh,780px);max-height:var(--project-height,100dvh);border-radius:18px 18px 0 0;border-bottom:0}
+ #projectMenu::backdrop{background:#10241e73}
+ .project-body{flex:1;padding:12px 10px 0}
+ #projectMenu .project-footer{padding:8px 10px calc(8px + env(safe-area-inset-bottom))}
+ #projectMenu .project-actions{font-size:12px;gap:3px}
+ #projectMenu .project-actions button:not(#projectDone){padding-inline:3px}
+ #projectSearch,#projectMenu #projectGroupName{font-size:16px}
+ #projectMenu .organize{gap:7px}
+ #projectMenu .organize label{font-size:12px}
+ #projectOptions{flex:1;max-height:none}
+ #projectOptions .project-member{margin-left:20px}
+ #projectOptions .toggle-members{min-width:44px;min-height:44px;padding-inline:3px}
+ #projectMenu .organize select{padding:4px;font-size:13px}
+ #project,#projectSearch,#projectActivity,#projectOptions label,.project-actions button,#manageProjects,#projectGroups summary{min-height:44px}
+ #trends button,#trends :is(input,select),.report-settings select{min-height:44px}
+ #trends table :is(th,td){padding:8px 4px}
+ #trends .responsive thead{position:absolute;clip-path:inset(50%);height:1px;width:1px;overflow:hidden}
+ #trends .responsive,#trends .responsive tbody{display:block}
+ #trends .responsive tr{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);border-bottom:1px solid var(--border);padding-block:5px}
+ #trends .responsive tr :is(td,th){border:none;text-align:left;min-width:0}
+ #trends .responsive tbody th,#trends .responsive td.wide{grid-column:1/-1}
+ #trends .responsive td:before{display:block;content:attr(data-label);font-size:11px;color:var(--muted)}
+ #trends .metrics{grid-template-columns:1fr;gap:6px}
+ #trends .metric{padding:12px}
+ #trends .metric strong{font-size:25px}
+ #trends .task-link{min-height:36px}
+}
+.primary-nav,.section-controls,.highlights-title{display:flex;align-items:center;gap:10px;justify-content:space-between}
+.primary-nav button{border:0;border-bottom:3px solid transparent;background:transparent;color:#dbeae4;font-size:14px;font-weight:550;padding:20px 6px 17px;border-radius:0}
+.primary-nav button:hover{background:#214f45}
+.primary-nav button[aria-pressed=true]{color:white;border-color:#b8d99e}
+header strong{white-space:nowrap}
+.intro{padding:24px 0 0}
+#pageTitle{font-size:clamp(35px,5vw,55px);max-width:100%;overflow-wrap:anywhere}
+#modeNote{margin:10px 0 20px}
+.section-controls{margin:0 0 14px;flex-wrap:wrap}
+.details-menu{margin:0}
+#back{font-size:13px;margin-left:auto}
+.highlights-title{align-items:baseline;flex-wrap:wrap}
+#findingBasis{font-size:13px}
+#findings{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));margin-top:15px}
+#findings button{display:flex;flex-direction:column;align-items:start;text-align:left;gap:6px;background:transparent;border:none;border-radius:0;padding:2px 18px;overflow-wrap:anywhere}
+#findings button+button{border-left:1px solid var(--border)}
+#findings button:first-child{padding-left:0}
+#findings button:last-child{padding-right:0}
+#findings b{color:var(--forest);font-size:16px}
+#findings strong{font-size:21px;font-variant-numeric:tabular-nums;color:var(--green)}
+#findings span{color:var(--muted);font-size:14px}
+#findings small{margin-top:auto;padding-top:4px;color:var(--green);font-weight:600}
+#findings button:hover small,.return:hover{text-decoration:underline}
+#findings .empty{grid-column:1/-1}
+#summary .panel{margin-top:0;margin-bottom:14px}
+#summary .summary-grid .panel{min-width:0}
+#localNarrative,#monthlyComment,#modelHelp{margin-top:10px}
+#modelHelp summary,.outcome-month summary{color:var(--green);cursor:pointer;font-weight:600}
+#outcomes>p,#outcomes .metrics,.outcome-month{margin:12px 0}
+.outcome-month{padding:12px 0;border-top:1px solid var(--border)}
+.outcome-month article{margin:12px 0 4px;padding:12px;background:#f5f8f3;border-radius:8px;overflow-wrap:anywhere}
+.outcome-month article p{margin:5px 0}
+#outcomes .metric strong{font-size:32px}
+.settings-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px}
+#settings .panel{padding:20px;min-width:0;margin-top:0}
+#settings :is(label,h3,button){margin-top:14px}
+#settings p{margin-top:7px;font-size:14px;max-width:88ch;overflow-wrap:anywhere}
+#settings label{display:grid;gap:5px;font-size:14px;font-weight:600;min-width:0}
+#settings :is(select,input,textarea){background:#fffefa;border:1px solid #b6c6bf;border-radius:6px;padding:7px;font-size:14px;font-weight:400;min-width:0;max-width:100%;min-height:40px}
+#settings textarea{resize:vertical;font-family:inherit;font-size:14px}
+#settings .check{display:flex;gap:10px;align-items:center}
+#settings input[type=checkbox]{accent-color:var(--green);min-height:18px;width:18px;flex:none;margin:0}
+#settings code{display:block;padding:12px;margin:12px 0 4px;background:#f4f8f5;border:1px solid var(--border);border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
+#settings .limit-form{gap:8px;margin-top:0}
+#settings #policyTable{margin-top:12px}
+#policyTable :is(th,td){white-space:normal;padding:6px;font-size:13px}
+#copyCommand{background:var(--forest);color:white}
+#copyStatus{color:var(--green);font-size:13px}
+.price-warning{border:1px solid #e4c584;border-left:4px solid #ae701c;border-radius:8px;background:#fff6e6;color:#6c4106;padding:12px 15px;margin:10px 0 16px;font-size:14px;line-height:1.5;overflow-wrap:anywhere}
+.price-warning strong{display:block;margin-bottom:3px}
+.price-warning code{font-size:.94em;font-weight:600;white-space:normal}
+.price-warning p{color:inherit;margin:2px 0}
+.partial-price{color:#855111;font-weight:600;font-size:12px;white-space:normal}
+@media(max-width:960px){
+ header>div{flex-direction:column;align-items:start;padding-top:14px;gap:3px}
+ .primary-nav{width:100%}
+ .primary-nav button{padding:12px 2px 9px}
+ .settings-grid{grid-template-columns:minmax(0,1fr);gap:0}
+}
+@media(max-width:720px){
+ .primary-nav{display:grid;grid-template-columns:auto 1fr 1fr;gap:0 4px}
+ .primary-nav button{font-size:13px;min-height:44px}
+ .primary-nav button[aria-pressed=true]{background:#225347}
+ #pageTitle{font-size:clamp(30px,8vw,40px)}
+ .section-controls{gap:4px}
+ #back{margin-left:0;min-height:38px}
+ #findings{grid-template-columns:1fr;margin-top:4px}
+ #findings button{padding:10px 0;gap:3px}
+ #findings button+button{border-left:none;border-top:1px solid var(--border)}
+ #findings small{padding:0}
+ #settings .panel{padding:14px}
+ #settings :is(select,button,input:not([type=checkbox])){min-height:44px}
+ #settings .limit-form input{width:100%}
+ #outcomes .metric strong{font-size:26px}
+}
+#reviewRecovery,#legacyPreview,#legacySources:not(:empty){padding:12px;margin:12px 0;border:1px solid #d3dfd9;border-radius:8px;background:#f7faf8}
+#reviewRecovery{background:#fff6e6;border-color:#e4c584}
+#reviewRecovery p,#legacyPreview p,.linked-work p{margin-bottom:6px}
+#reviewRecovery details{margin:6px 0}
+#reviewRecovery summary{cursor:pointer}
+#reviewRecovery ol{max-height:12em;overflow:auto}
+#legacySources button,#reviewRecovery button{margin:4px 6px 4px 0}
+.linked-work{margin-block:16px;padding-block:12px;border-block:1px solid var(--border)}
+.linked-work h4{margin:0 0 5px}
+#followupList{padding:0;list-style:none}
+#followupList li{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:14px;margin:5px 0}
+#followupTotals,.linked-summary{font-size:14px;overflow-wrap:anywhere;color:var(--teal)}
+#outcomeMetrics .metric h2{line-height:1.35}
+#outcomeExclusions:empty{display:none}
+</style></head><body>
+<header><div>
+  <strong>Claude Code Monitor</strong>
+  <nav class="primary-nav" aria-label="Main navigation">
+    <button id="summaryTab" data-section="overview" aria-controls="summary" aria-pressed="true">Overview</button>
+    <button id="tasksTab" data-section="tasks" aria-controls="explorer types" aria-pressed="false">Tasks</button>
+    <button id="efficiencyTab" data-section="efficiency" aria-controls="efficiency contextHistory" aria-pressed="false">Efficiency</button>
+    <button id="recommendationsTab" data-section="recommendations" aria-controls="review myReviews" aria-pressed="false">Recommendations</button>
+    <button id="trendsTab" data-section="trends" aria-controls="trends monthlyReview outcomes" aria-pressed="false">Trends</button>
+    <button id="settingsTab" data-section="settings" aria-controls="settings" aria-pressed="false">Settings</button>
+  </nav>
+</div></header>
+<main><div class="intro"><h1 id="pageTitle" tabindex="-1">Overview</h1>
+<div class="report-settings">
+<div class="project-filter" id="projectFilter">
+  <span id="projectLabel">Projects</span>
+  <button id="project" aria-labelledby="projectLabel projectValue" aria-controls="projectMenu" aria-haspopup="dialog" aria-expanded="false"><span id="projectValue">All projects</span></button>
+  <dialog id="projectMenu" aria-label="Projects" hidden>
+   <div class="project-body">
+    <div class="organize">
+      <label>Group by<select id="projectMode"><option value="repository">Repository</option><option value="worktree">Worktree</option><option value="directory">Directory</option></select></label>
+      <label>Show<select id="projectStatus" aria-describedby="projectStatusNote">
+        <option value="all">All statuses</option>
+        <optgroup label="Repository check"><option value="git">Git verified</option><option value="unverified">Unverified</option><option value="historical">Historical</option></optgroup>
+        <optgroup label="Mappings"><option value="unmapped">Unmapped</option><option value="mapped">Manually mapped</option></optgroup>
+      </select></label>
+    </div>
+    <p id="projectStatusNote" class="sub" hidden></p>
+    <input type="search" id="projectSearch" placeholder="Search projects" aria-label="Search projects" aria-controls="projectOptions" autocomplete="off" spellcheck="false">
+    <div class="project-actions" id="projectRefine">
+      <label id="projectActivity"><input type="checkbox" id="projectActive"><span id="projectActivityLabel">Calls in this period</span></label>
+      <button id="resetProjectFilters">Reset filters</button>
+    </div>
+    <div class="project-actions"><span id="projectMatches" role="status"></span><button id="addProjects">Add matches</button></div>
+    <div id="projectOptions" role="group" aria-label="Projects to include"><p id="projectEmpty" hidden>No matching projects. Try resetting the filters.</p></div>
+    <p id="projectLookupNote" class="sub"></p>
+    <div class="project-tools">
+    <button id="manageProjects">Mappings →</button>
+    <details id="projectGroups">
+      <summary>Saved groups</summary>
+      <div class="project-actions">
+        <select id="savedProjectGroup" aria-label="Saved project group"><option value="">Choose a group</option></select>
+        <button id="applyProjectGroup" aria-describedby="projectGroupStatus">Apply</button>
+        <button id="deleteProjectGroup">Delete</button>
+      </div>
+      <div class="project-actions">
+        <input id="projectGroupName" aria-label="New group name" maxlength="60" autocomplete="off" placeholder="New group name">
+        <button id="saveProjectGroup">Save selection</button>
+      </div>
+      <p id="projectGroupStatus" role="status"></p>
+      <p id="projectGroupStorage">Saved in this browser for this collection. Groups change only the project filter.</p>
+    </details>
+    </div>
+   </div>
+   <div class="project-actions project-footer"><button id="clearProjects">Clear selection</button><span id="projectCount" role="status"></span><button id="projectDone">Done</button></div>
+  </dialog>
+</div>
+<label class="date-control" id="calendarPeriod" hidden>Review month (UTC)<select id="reviewMonth"></select></label>
+<label class="date-control" id="reportPeriod">Report period<select id="period"><option value="all">All dates</option><option value="today">Today (scan day)</option><option value="week">Last 7 days</option><option value="rolling">Last 30 days</option></select></label>
+<label class="date-control">Reporting mode<select id="reportMode"><option value="api">API cost</option><option value="subscription">Subscription</option><option value="bedrock">Bedrock cost</option><option value="task">Per task</option></select></label>
+</div></div><p id="modeNote"></p><p id="reportNotice" role="status" class="price-warning" hidden></p>
+<div id="projectScope" class="sub" hidden><button id="allProjects">Show all projects</button></div>
+<section id="summary" aria-label="Overview">
+<div class="metrics" id="metrics"></div>
+<div id="overviewPricing" role="status"></div>
+<section id="highlights" class="panel" aria-labelledby="highlightsHeading">
+  <div class="highlights-title"><h2 id="highlightsHeading">What stands out</h2><p class="sub" id="findingBasis"></p></div>
+  <div id="findings"></div>
+  <button type="button" class="task-link" id="largestTask" hidden></button>
+  <button type="button" class="task-link" id="overviewAlert" hidden></button>
+</section>
+<div class="summary-grid"><section class="panel"><h2 id="trendTitle">Spend over time</h2><div class="trend" id="trend"></div>
+<p class="driver" id="driver"></p><button type="button" id="openTrends" aria-controls="trends">Compare projects &amp; days →</button>
+<button type="button" id="openMonthlySummary" aria-controls="monthlyReview">Monthly summary and recommendations →</button></section>
+<section class="panel"><h2 id="oppsTitle">Pending trials</h2><p class="panel-intro" id="oppsNote">Open the flagged tasks behind each same-usage estimate.</p><div id="opps"></div><button id="priceIncreases" class="task-link" hidden></button></section></div><section class="panel"><h2>Token use</h2><div class="token-bar" id="tokenBar" aria-hidden="true"></div><div class="breakdown" id="breakdown"></div>
+<div class="investigate"><button id="openTasks">Explore all tasks →</button><button id="openEfficiency">Investigate efficiency →</button></div></section></section>
+<section id="details" aria-labelledby="pageTitle" hidden>
+<div class="section-controls">
+  <nav class="details-menu" data-submenu="tasks" aria-label="Tasks" hidden>
+    <button data-pane="tasks" aria-controls="explorer">All tasks</button>
+    <button data-pane="types" aria-controls="types">Task types</button>
+  </nav>
+  <nav class="details-menu" data-submenu="efficiency" aria-label="Efficiency" hidden>
+    <button data-pane="efficiency" aria-controls="efficiency">Diagnostics</button>
+    <button data-pane="history" aria-controls="contextHistory">Context history</button>
+  </nav>
+  <nav class="details-menu" data-submenu="recommendations" aria-label="Recommendations" hidden>
+    <button data-pane="queue" aria-controls="review">Review queue</button>
+    <button data-pane="reviews" aria-controls="myReviews">My reviews</button>
+  </nav>
+  <nav class="details-menu" data-submenu="trends" aria-label="Trends" hidden>
+    <button data-pane="trends" aria-controls="trends">Projects &amp; days</button>
+    <button data-pane="monthly" aria-controls="monthlyReview">Monthly review</button>
+    <button data-pane="outcomes" aria-controls="outcomes">Trial outcomes</button>
+  </nav>
+  <button class="return" id="back">← Back to overview</button>
+</div>
+<section class="panel" id="outcomes" aria-labelledby="outcomesHeading" hidden>
+  <h2 id="outcomesHeading">Trial outcomes</h2>
+  <p class="sub">Dates select baseline calls. Both tasks must be in the selected projects. A verified trial requires two whole, priced tasks and a saved model change confirmed by the later task’s main calls and effort.</p>
+  <div class="metrics" id="outcomeMetrics"></div>
+  <p class="sub" id="outcomeScope"></p>
+  <p class="sub" id="outcomeExclusions"></p>
+  <div id="outcomeGroups"></div>
+  <button id="manageTrials" type="button">Open my reviews →</button>
+</section>
+<section class="panel" id="trends" aria-labelledby="trendHeading" hidden>
+  <div class="trend-heading"><h2 id="trendHeading" tabindex="-1">Projects &amp; days</h2>
+    <button id="trendTasks" type="button">Explore matching tasks →</button></div>
+  <div class="trend-controls">
+    <label>Through (UTC)<input type="date" id="trendEnd"></label>
+    <div class="trend-range" aria-label="Period ending on selected date">
+      <button data-span="1">1 day</button><button data-span="7">7 days</button><button data-span="30">30 days</button>
+    </div>
+  </div>
+  <p id="trendDates" class="sub"></p><p id="coverageNote" class="sub" role="status"></p>
+  <div id="trendPricing" role="status"></div>
+  <div class="metrics" id="periodMetrics"></div>
+  <p class="sub" id="taskAverages"></p>
+  <button id="configureLimits" class="task-link">Set spending alerts →</button>
+  <p class="limit-alert" id="limitAlert" role="status" hidden></p>
+  <div class="trend-heading"><h3>Project comparison</h3>
+    <label class="organize">Group by <select id="trendGrouping"><option value="repository">Repository</option><option value="worktree">Worktree</option><option value="directory">Directory</option></select></label>
+  </div>
+  <p class="sub" id="groupingNote"></p>
+  <p class="sub">Select a name to focus on one project. Use Projects above to combine several. Potential savings use the current period’s calls at the suggested rates.</p>
+  <table class="responsive"><thead><tr><th>Project</th><th>Est. cost</th><th>Potential savings</th><th>Tokens</th><th>Tokens / task</th><th>Cache cost</th><th>Model mix by calls</th></tr></thead><tbody id="projectRows"></tbody></table>
+  <div class="columns">
+    <section><h3>Daily usage</h3>
+      <p class="sub">Bars share one scale per column across the selected period. Select a date to see its tasks.</p>
+      <table class="responsive"><thead><tr><th>UTC day</th><th>Tokens</th><th>Est. cost</th><th>Tokens / task</th></tr></thead><tbody id="dayRows"></tbody></table>
+      <div class="trend-paging"><button id="olderDays">Earlier</button><span id="dayRange"></span><button id="newerDays">Later</button></div>
+    </section>
+    <section><h3 id="sessionsTitle">Most expensive sessions</h3><p id="sessionNote" class="sub"></p>
+      <table class="responsive"><thead><tr><th>Session</th><th>Tokens</th><th>Est. cost</th></tr></thead><tbody id="sessionRows"></tbody></table>
+      <button id="moreSessions" hidden>Show more sessions</button>
+    </section>
+  </div>
+</section>
+<section id="settings" aria-label="Settings" hidden>
+  <div class="settings-grid">
+    <section class="panel">
+      <h2>Reporting preferences</h2>
+      <p>Choose a reporting mode above. This browser remembers your preferences for this collection when storage is available.</p>
+      <label>Default review queue<select id="queueDefault"></select></label>
+      <p id="preferenceStatus" role="status"></p>
+  <details class="thresholds"><summary>Local spending alerts</summary>
+    <form class="limit-form" id="limitForm">
+      <label>Daily USD<input type="number" id="dayLimit" step="any" min="0" placeholder="Off"></label>
+      <label>Session USD<input type="number" id="sessionLimit" step="any" min="0" placeholder="Off"></label>
+      <button type="submit">Save limits</button><button type="button" id="resetLimits">Clear limits</button>
+    </form>
+    <p>Estimates for the selected projects and dates only. Leave blank to turn off. No background monitoring or notifications.</p>
+    <p id="limitStatus" class="review-message" role="status"></p>
+  </details>
+      <button type="button" id="checkAlerts" class="task-link">View alerts in Trends →</button>
+    </section>
+    <section class="panel">
+      <h2>Review policy</h2>
+      <p id="policyStatus"></p>
+      <label>Task type<select id="policyClass"></select></label>
+      <div id="policyTable"></div>
+      <p>The table shows the standard ceilings. When scope is inferred from recorded work, the rules never apply a stricter ceiling than for medium tasks.</p>
+      <label>Minimum confidence for the queue<input type="number" min="0" max="1" step="any" id="queueConfidence" placeholder="Use scan threshold"></label>
+      <p id="confidenceStatus" role="status"></p>
+    </section>
+  </div>
+  <section class="panel" id="projectMappings">
+    <h2 tabindex="-1" id="mappingTitle">Project mappings</h2>
+    <p id="projectCoverageSummary"></p>
+    <p>Assign a directory to a repository for reporting. A recorded parent is a naming hint. Only Git can verify a worktree. Your mappings stay in this browser for this collection.</p>
+    <div class="settings-grid">
+      <div>
+        <label>Directory to assign<select id="mappingDirectory"></select></label>
+        <p id="directoryEvidence"></p>
+      </div>
+      <div>
+        <label>Group with<select id="mappingTarget"></select></label>
+        <label id="newRepoLabel" hidden>New repository label<input id="newRepoName" autocomplete="off" maxlength="70"></label>
+      </div>
+    </div>
+    <button id="assignProject" type="button">Save mapping</button>
+    <p id="mappingStatus" role="status"></p>
+    <div id="assignedProjects"></div>
+  </section>
+  <section class="panel">
+    <h2>Pricing and privacy</h2>
+    <p id="currentPrivacy"></p>
+    <p>These options build a command for a new HTML file. They do not change what is embedded in the open file.</p>
+    <div class="settings-grid">
+      <div>
+        <label>Report directory<input id="reportDir" type="text" autocomplete="off" placeholder="REPORT_DIR"></label>
+        <label>Local price table (optional)<input id="ratePath" type="text" autocomplete="off" placeholder="/path/to/rates.json"></label>
+        <p id="pricingHint"></p>
+        <label>Comparison models (optional)<textarea rows="3" id="comparisonModels" placeholder="One model ID per line"></textarea></label>
+        <p>Leave blank for every model in the price table.</p>
+      </div>
+      <div>
+        <h3>Include in the new dashboard</h3>
+        <label class="check"><input id="embedRequests" type="checkbox">All available request excerpts</label>
+        <label class="check"><input id="embedNames" type="checkbox">Project directory names</label>
+        <p>Includes repository and worktree names and short directory labels. Uncheck to use numbers only.</p>
+        <p>Flagged excerpts are always embedded. Filters cannot redact an HTML report.</p>
+        <h3>Share counts only</h3>
+        <p id="shareScope" role="status"></p>
+        <p>Includes all task types and label sources for the selected projects and UTC dates. Only usage counts and UTC months go into the download. The original HTML still contains the full report.</p>
+        <button id="downloadCounts" type="button">Download aggregate.json</button>
+        <details><summary>Rescan transcripts separately</summary>
+          <p>Replace every placeholder for a new scan. Use UTC timestamps with Z and an exclusive end. One CLI project root includes descendants and may cover different projects from your selection. Use the download above for this exact view.</p>
+          <code>python3 -m ccmonitor report --no-config --aggregate-only --projects-dir 'TRANSCRIPT_DIR' --project 'PROJECT_ROOT' --entrypoint 'ENTRYPOINT' --since 'START_UTC' --until 'END_UTC_EXCLUSIVE' --out 'SHARE_DIR'</code>
+        </details>
+      </div>
+    </div>
+    <h3>Rebuild from existing reports</h3>
+    <p>Use full paths or paths relative to your terminal. Run this command in a POSIX shell. It replaces any existing configured.html in the report directory.</p>
+    <code id="buildCommand" tabindex="0"></code>
+    <button type="button" id="copyCommand">Copy command</button>
+    <span id="copyStatus" role="status"></span>
+  </section>
+</section>
+<section class="panel" id="myReviews" aria-labelledby="reviewsHeading" hidden>
+  <h2 id="reviewsHeading">My reviews</h2>
+  <p class="sub">Open a task to compare models, save a decision or link a later task. Your reviews stay in this browser. Export a backup before moving the report or clearing browser data.</p>
+  <div class="review-picker">
+    <label>Show<select id="reviewFilter"><option value="">All saved reviews</option><option value="planned">Trials to follow up</option><option value="outcome">Recorded outcomes</option><option value="keep">Kept configuration</option><option value="incorrect">Incorrect classification</option><option value="dismiss">Dismissed</option></select></label>
+    <div class="review-actions"><button id="exportReviews">Export reviews</button><button id="importReviews">Import reviews</button><input id="reviewFile" type="file" accept=".json,application/json" hidden></div>
+  </div>
+  <p class="storage-warning" id="storageWarning"></p>
+  <p class="review-message" role="status" id="backupStatus"></p>
+  <section id="reviewRecovery" aria-label="Recover original reviews" hidden></section>
+  <div id="legacySources"></div>
+  <section id="legacyPreview" aria-labelledby="legacyTitle" hidden>
+    <h3 id="legacyTitle" tabindex="-1">Check the previous project selection</h3>
+    <p class="sub">An older spelling of a project filter can refer to different directories over time. Merge only if these reviews belong to this collection. Existing decisions will be kept.</p>
+    <p id="legacySummary"></p>
+    <div class="review-actions"><button id="confirmLegacy">Merge into this collection</button><button id="cancelLegacy">Cancel</button></div>
+  </section>
+  <p class="sub" id="reviewStats"></p>
+  <div id="savedReviews"></div>
+</section>
+<section class="panel" id="efficiency" aria-labelledby="efficiencyHeading" hidden>
+  <h2 id="efficiencyHeading" tabindex="-1">Usage diagnostics</h2>
+  <p class="sub" id="efficiencyStatus"></p>
+  <div id="efficiencyCosts"></div>
+  <h3>What to investigate</h3>
+  <p class="sub">These observations can overlap. They measure activity and possible causes, not recoverable savings.</p>
+  <div id="diagnostics"></div>
+</section>
 <section class="panel" id="contextHistory" aria-labelledby="historyHeading" hidden>
   <div class="titlebar"><div><h2 id="historyHeading">Context history</h2><p>Choose a main or worker thread to see its calls in the selected period. Each call’s prompt includes uncached input, cache reads and cache writes.</p></div></div>
   <p class="sub" id="historyStatus"></p>
@@ -99,21 +642,22 @@ header strong{font-size:19px}h1{font:500 clamp(40px,5.5vw,64px)/1.04 "Baskervvil
 </section>
 <section class="panel" id="monthlyReview" aria-labelledby="monthlyHeading" hidden>
   <div class="review-heading"><div><h2 id="monthlyHeading">Monthly review</h2><p class="sub">All task types and label sources in this report. Choose a month to compare it with the preceding month.</p></div>
-    <label>Review month <select id="reviewMonth"></select></label></div>
+  </div>
   <p id="monthlyDates" class="sub review-note"></p><p id="monthlyCoverage" class="sub review-note"></p>
+  <div id="monthPricing" role="status"></div>
   <div id="monthContent" hidden>
     <section class="narrative-card" id="narrativeCard" tabindex="-1" aria-labelledby="narrativeHeading">
-      <h3 id="narrativeHeading">Monthly summary and recommendations</h3>
+      <h3 id="narrativeHeading">Monthly summary</h3>
+      <p id="localNarrative"></p>
       <div id="monthlyComment" hidden><p id="reviewModel" class="sub"></p><p id="monthlyNarrative"></p></div>
-      <div id="modelHelp" hidden>
-        <p>Use an approved Sonnet model on Bedrock to explain this month’s spend and suggest trials. Run these commands from your terminal, replacing REPORT_DIR with your report directory.</p>
+      <details id="modelHelp" hidden><summary>Optional Bedrock commentary</summary>
+        <p>Use an approved Sonnet model on Bedrock to explain this month’s spend and suggest trials. Run these commands from your terminal, replacing REPORT_DIR with your report directory. If shown, replace PRICE_FILE with the same local table. Both commands check the price table and the monthly figures. Confirm the preview matches these figures before sending. The summary writes a separate monthly HTML file.</p>
         <p><strong>1. Preview the monthly figures locally</strong></p><code id="previewCommand"></code>
         <p><strong>2. Generate the summary through Bedrock</strong></p><p class="sub">Replace MODEL_ID with your approved Bedrock model ID. This sends monthly aggregates and saves the summary locally. Reopen the generated dashboard to read it here.</p><code id="summaryCommand"></code>
-      </div>
-      <p id="noNarrativeData" hidden>This month has no recorded calls to summarize.</p>
+      </details>
     </section>
     <div class="review-grid"><div><h3>Usage and estimated cost</h3><div class="tablewrap" id="monthMetrics"></div></div>
-      <div><h3>Trials worth reviewing</h3><p class="sub">These estimates hold token usage fixed. Select a type to find requests to try at the suggested settings and compare the quality.</p><div id="monthTrials"></div></div></div>
+      <div><h3>Pending trials</h3><p class="sub">Unreviewed tasks with positive estimated savings at fixed usage and the selected confidence threshold. Historical estimates include reviewed tasks.</p><div id="monthTrials"></div></div></div>
     <h3>Spend changes by task type</h3><p class="sub review-note">Tasks count once per period with recorded calls. Cost per task includes its subagent calls. Changes can reflect workload or task mix.</p>
     <div class="tablewrap" id="monthDrivers"></div>
 
@@ -130,19 +674,115 @@ header strong{font-size:19px}h1{font:500 clamp(40px,5.5vw,64px)/1.04 "Baskervvil
     <div><dt>Unattributed</dt><dd>These model calls could not be linked to a user request. They count toward usage totals and have no task label.</dd></div>
   </dl>
 </details>
-<p id="status" role="status" class="sub"></p></div><div id="typePortfolio"><div class="cards" id="cards"></div><p class="summary-note" id="cacheSummary"></p><p class="summary-note">USD estimates use the selected price table. The trial applies to flagged main-thread calls. It holds token and cache usage fixed, so estimated token savings are zero. Ranges reflect uncertain task scope.</p>
+<p id="status" role="status" class="sub"></p></div><div id="typePortfolio"><div class="cards" id="cards"></div><div id="typePricing" role="status"></div><p class="summary-note" id="cacheSummary"></p><p class="summary-note">USD estimates use the selected price table. The trial applies to flagged main-thread calls. It holds token and cache usage fixed, so estimated token savings are zero. Ranges reflect uncertain task scope.</p>
 </div><section class="panel" id="timeline" aria-labelledby="activity"><div class="titlebar"><div><h2 id="activity">Spend and usage over time</h2><p>Expand a month and select a task type to open its flagged tasks in the review queue. Select the month name to filter the dashboard.</p></div><div class="seg" aria-label="Chart metric"><button id="excluded" aria-pressed="true">Exclude cache reads</button><button id="all" aria-pressed="false">All tokens</button></div></div><div class="key" id="key"></div><div id="chart" class="tablewrap"></div></section>
 <section class="panel" id="types"><div class="titlebar"><div><h2>Task types</h2><p>Select a type to open its flagged tasks in the review queue. Cost share is its portion of selected spend. Savings % uses that type’s estimated cost as its baseline.</p></div></div><details class="type-guide"><summary>Task type definitions and examples</summary><dl><div><dt>Exploration</dt><dd>Find or explain something in the existing code or files.</dd><dd class="guide-example">“Where does the monitor count cache reads?”</dd></div><div><dt>Research</dt><dd>Gather information from outside sources, such as documentation.</dd><dd class="guide-example">“What do the ccusage docs say about offline mode?”</dd></div><div><dt>Analysis</dt><dd>Review evidence, compare options, or judge whether something is correct.</dd><dd class="guide-example">“Do the session totals support keeping our native counter?”</dd></div><div><dt>Architecture</dt><dd>Design how a system should work or plan how its parts fit together.</dd><dd class="guide-example">“How should we store task ownership when agents launch other agents?”</dd></div><div><dt>Implementation</dt><dd>Make a requested change to code, documentation, or configuration.</dd><dd class="guide-example">“Add a date filter to the dashboard.”</dd></div><div><dt>Debugging</dt><dd>Trace a failure to its cause or fix the behavior that broke.</dd><dd class="guide-example">“Why does selecting a date range make the chart go blank?”</dd></div><div><dt>Chore</dt><dd>Carry out routine work such as formatting, merging, or running a known command.</dd><dd class="guide-example">“Run the existing test suite.”</dd></div><div><dt>Conversation</dt><dd>Exchange a greeting, thanks, or acknowledgement that asks for no further work.</dd><dd class="guide-example">“Thanks, that answers my question.”</dd></div></dl></details><div class="seg type-switch" aria-label="Task type table view"><button id="costView" aria-pressed="true">Cost &amp; token totals</button><button id="tokenView" aria-pressed="false">Token detail &amp; trend</button></div><div class="tablewrap"><table><thead><tr id="typeColumns"></tr></thead><tbody id="typesBody"></tbody></table></div></section>
-<section class="panel" id="review"><div class="titlebar"><div><h2 id="queueHeading" tabindex="-1" aria-describedby="queueSelection">Review queue</h2><p>Tasks flagged as over-provisioned at the report’s confidence threshold. Costs and token counts cover the selected call dates. The policy trial assumes the same token usage.</p></div><div class="queue-controls"><span class="candidate" id="num"></span></div></div><div class="queue-selection"><div><p id="queueOrigin"></p><p id="queueSelection"></p></div></div><details class="pricing-note"><summary>How the cost comparison works</summary><p>Both estimates use the selected USD price table. Each recorded call keeps its input, output, cache reads, 5-minute writes and 1-hour writes. The trial changes the main-thread model and keeps subagent calls at their recorded model. With fixed usage, changing effort alone saves $0.00.</p><p>Trial models follow the local task policy. Missing prices appear as unavailable. Where scope changes the trial, each scenario has a price and sorting uses the lowest estimated savings. These figures do not represent a Bedrock invoice or company-negotiated rates.</p></details><div class="tablewrap"><table><thead><tr><th>Request</th><th>Actual model &amp; effort</th><th>Policy trial</th><th>Est. savings</th><th>Why flagged</th><th>Cache writes</th><th>Excl. reads</th></tr></thead><tbody id="rows"></tbody></table></div><div class="pager"><span id="page"></span><button id="prev">Previous</button><button id="next">Next</button></div><p class="sub foot">Each actual entry is a model and effort pair used on the full task’s main thread. When a task used several pairs, the percentages show their shares of main-thread tokens. The largest share determines the flag. The trial lowers settings above the policy ceiling and uses the ceiling as a starting point when effort was unrecorded. Suggested families are Haiku, Sonnet and Opus. Savings and quality at the trial setting are unmeasured.</p></section>
+<section class="panel" id="review"><div class="titlebar"><div><h2 id="queueHeading" tabindex="-1" aria-describedby="queueSelection">Review queue</h2><p>Tasks flagged as over-provisioned at the report’s confidence threshold. Costs and token counts cover the selected call dates. The policy trial assumes the same token usage.</p></div><div class="queue-controls"><label>Reviews <select id="queueVisibility"><option value="active">Exclude dismissed</option><option value="pending">Unreviewed only</option><option value="opportunities">Pending savings</option><option value="planned">Planned trials</option><option value="dismissed">Dismissed</option><option value="incorrect">Incorrect classification</option><option value="effort">Effort only</option><option value="zero">No price change</option><option value="unpriced">Missing prices</option><option value="increases">Potential increases</option><option value="all">Include dismissed</option></select></label><span class="candidate" id="num"></span></div></div><div class="queue-selection"><div><p id="queueOrigin"></p><p id="queueSelection"></p></div></div><div id="queuePricing" role="status"></div><details class="pricing-note"><summary>How the cost comparison works</summary><p>Both estimates use the selected USD price table. Each recorded call keeps its input, output, cache reads, 5-minute writes and 1-hour writes. The trial changes the main-thread model and keeps subagent calls at their recorded model. With fixed usage, changing effort alone saves $0.00.</p><p>Trial models follow the local task policy. Estimated cost includes all priced calls. Savings compare only calls with both recorded and policy prices. Where scope changes the trial, each scenario has a price and sorting uses the lowest estimated savings. These figures do not represent a Bedrock invoice or company-negotiated rates.</p></details><div class="tablewrap"><table><thead><tr><th>Request</th><th>Actual model &amp; effort</th><th>Policy trial</th><th>Est. savings</th><th>Why flagged</th><th>Cache writes</th><th>Excl. reads</th></tr></thead><tbody id="rows"></tbody></table></div><div class="pager"><span id="page"></span><button id="prev">Previous</button><button id="next">Next</button></div><p class="sub foot">Each actual entry is a model and effort pair used on the full task’s main thread. When a task used several pairs, the percentages show their shares of main-thread tokens. The largest share determines the flag. The trial lowers settings above the policy ceiling and uses the ceiling as a starting point when effort was unrecorded. Suggested families are Haiku, Sonnet and Opus. Savings and quality at the trial setting are unmeasured.</p></section>
+<section class="panel" id="explorer" aria-labelledby="explorerHeading" hidden>
+  <div class="titlebar"><div><h2 id="explorerHeading" tabindex="-1">All tasks</h2>
+    <p>Totals include only calls in the selected projects and dates. Additional call filters find tasks within that selection.</p></div></div>
+  <form class="filters" id="explorerControls">
+    <label>Search tasks<input type="search" id="taskSearch" placeholder="Request, task number or ID"></label>
+    <label>Order by<select id="taskOrder">
+      <option value="cost">Highest estimated cost</option><option value="calls">Most calls</option>
+      <option value="writes">Most cache writes</option><option value="reads">Most cache reads</option>
+      <option value="tokens">Most tokens</option><option value="confidence">Lowest class confidence</option>
+      <option value="recent">Latest call</option>
+    </select></label>
+    <details id="moreFilters"><summary>More filters</summary>
+      <div class="extra-filters">
+        <label>Session<select id="taskSession"><option value="">All sessions</option></select></label>
+        <label>Model<select id="taskModel"><option value="">All models</option></select></label>
+        <label>Effort<select id="taskEffort"><option value="">All efforts</option></select></label>
+        <label>Thread<select id="taskThread"><option value="">All threads</option><option value="main">Main</option><option value="worker">Subagent</option></select></label>
+        <label>Review status<select id="taskFlag"><option value="">All statuses</option><option value="yes">Flagged</option><option value="no">Unflagged</option></select></label>
+        <label>Min. cost (USD)<input id="minCost" type="number" min="0" step="any"></label>
+        <label>Min. calls<input id="minCalls" type="number" min="0"></label>
+        <label>Min. cache writes (tokens)<input id="minWrites" type="number" min="0"></label>
+        <label>Min. cache reads (tokens)<input id="minReads" type="number" min="0"></label>
+        <label>Max. class confidence<input id="maxConfidence" type="number" min="0" max="1" step="0.01"></label>
+      </div>
+    </details>
+  </form>
+  <p class="sub" id="requestScope"></p>
+  <p id="explorerCount" role="status"></p>
+  <div id="taskPricing" role="status"></div>
+  <div class="tablewrap"><table id="explorerTable"><thead><tr>
+    <th>Task</th><th>Est. cost</th><th>Calls</th><th>Cache writes</th><th>Cache reads</th><th>Class confidence</th><th>Review</th>
+  </tr></thead><tbody id="explorerRows"></tbody></table></div>
+  <div class="pager"><span id="taskRange" aria-live="polite"></span><button id="prevTasks">Previous</button><button id="nextTasks">Next</button></div>
+</section>
 </section><p class="sub foot">Local snapshot. Dates select calls, so one task can contribute to multiple months. Input, cache writes, cache reads and output are token counts. Dollar estimates use the selected local price table. Potential savings hold token and cache usage fixed.</p>
 <footer class="report-credit"><a href="https://github.com/lilabrooks/claude-code-monitor" rel="noreferrer">Generated by Claude Code Monitor</a></footer>
 </main>
-<dialog id="detail"><div class="titlebar"><h2 id="detailTitle"></h2><button id="close" aria-label="Close task details">Close</button></div><div id="detailBody"></div></dialog>
+<dialog id="detail" aria-labelledby="detailTitle">
+  <div class="titlebar"><h2 id="detailTitle"></h2><button id="close" aria-label="Close task details">Close</button></div>
+  <nav class="task-tabs" id="taskTabs" aria-label="Task details">
+    <button data-task-view="detailBody" aria-controls="detailBody">Usage</button>
+    <button data-task-view="comparePanel" aria-controls="comparePanel">Compare &amp; review</button>
+    <button data-task-view="outcomePanel" aria-controls="outcomePanel">Record outcome</button>
+  </nav>
+  <p class="review-message" id="reviewStatus" role="status"></p>
+  <p class="storage-warning" id="reviewWarning"></p>
+  <div id="detailBody"></div>
+  <p id="reviewSubject" class="detail-request" hidden></p>
+  <div id="comparePanel" hidden>
+    <div id="compareOptions">
+      <h3>Model comparison</h3>
+      <p class="sub" id="scenarioDates"></p>
+      <div class="review-fields">
+        <label class="wide">Alternative model<select id="scenarioModel"></select></label>
+        <label>Trial effort<select id="scenarioEffort"></select></label>
+        <label>Extra main-thread usage (%)<input id="scenarioExtra" type="number" min="0" max="10000" step="any" value="0" required></label>
+      </div>
+      <div id="scenarioResults" aria-live="polite"></div>
+      <p class="sub">A model change applies to all main-thread calls. Extra usage repeats their mix proportionally. Worker costs stay fixed. Effort alone has no price adjustment. A trial is needed to measure usage and quality.</p>
+    </div>
+    <p id="noMain" class="sub" hidden>No main-thread calls in these dates. Choose a wider period to compare models.</p>
+    <form id="decisionForm">
+      <h3>My decision</h3>
+      <div class="review-fields">
+        <label>Action<select id="decision" required><option value="">Choose an action</option><option value="try">Try next time</option><option value="keep">Keep current configuration</option><option value="incorrect">Incorrect classification</option><option value="dismiss">Dismiss</option></select></label>
+        <label id="correctionLabel" hidden>Preferred task type<select id="correction"></select></label>
+      </div>
+      <p id="decisionHint" class="sub"></p>
+      <div class="review-actions"><button class="primary" type="submit">Save decision</button><button type="button" id="clearDecision">Clear decision</button></div>
+    </form>
+    <button type="button" id="toggleComplete" aria-pressed="false">Mark task complete</button>
+    <p class="sub">Per task mode counts only tasks you mark complete in its completed-task average.</p>
+  </div>
+  <form id="outcomePanel" hidden>
+    <h3>Compare recorded tasks</h3>
+    <p id="savedPlan" class="sub"></p>
+    <p class="sub">Choose a comparable later request. Both columns include calls in the selected projects across all dates, including workers. Differences may reflect task complexity.</p>
+    <div class="review-fields"><label class="wide">Later task<select id="laterTask" required></select></label></div>
+    <div id="pairReport" aria-live="polite"></div>
+    <div id="outcomeFields" class="review-fields">
+      <label>Retries<input type="number" id="trialRetries" min="0" step="1" required></label>
+      <label>Follow-up corrections<input type="number" id="trialCorrections" min="0" step="1" required></label>
+      <label>Escalated to another model?<select id="trialEscalation" required><option value="">Choose</option><option>Yes</option><option>No</option><option>Unknown</option></select></label>
+      <label>Result quality<select id="trialQuality" required><option value="">Choose</option><option>Excellent</option><option>Good</option><option>Fair</option><option>Poor</option><option>Unusable</option></select></label>
+      <label>Acceptable result?<select id="trialAccepted" required><option value="">Choose</option><option>Yes</option><option>No</option><option>Unsure</option></select></label>
+    </div>
+    <div id="followupPanel" class="linked-work" hidden>
+      <h4>Linked follow-up work</h4>
+      <p class="sub">Link any extra requests needed to finish the attempt. Each linked task counts once. Retry and correction counts alone do not identify their cost.</p>
+      <div class="review-fields"><label class="wide">Additional request<select id="followupTask"></select></label></div>
+      <div class="review-actions"><button type="button" id="addFollowup">Add request</button></div>
+      <ul id="followupList"></ul>
+      <p id="followupTotals" aria-live="polite"></p>
+    </div>
+    <div class="review-actions"><button class="primary" id="saveOutcome" type="submit">Save outcome</button><button type="button" id="clearOutcome">Remove outcome</button></div>
+  </form>
+</dialog>
+<script id="review-settings" type="application/json">__REVIEW_SETTINGS__</script>
+<script id="inspection-data" type="application/json">__INSPECTION_JSON__</script>
 <script id="context-history-data" type="application/json">__CONTEXT_JSON__</script>
 <script id="monthly-reviews" type="application/json">__MONTHLY_JSON__</script>
 <script id="snapshot" type="application/json">__TASKS_JSON__</script><script>
 'use strict';
-const tasks=JSON.parse(document.querySelector('#snapshot').textContent);
+const reportTasks=JSON.parse(document.querySelector('#snapshot').textContent);
+let tasks=reportTasks;
 const el=id=>document.getElementById(id), escapeText=v=>String(v).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const zero=()=>[0,0,0,0,0,0], add=(a,b)=>b.forEach((v,i)=>a[i]+=v);
 const writes=v=>v[2]+v[3], excl=v=>v[1]+writes(v)+v[5], total=v=>excl(v)+v[4];
@@ -161,9 +801,9 @@ if(first){
  }
 }
 let drillMonth='',drillOrigin='Spend and usage over time';
-function clearFilterFields(){drillMonth='';openMonths.clear();el('start').value=first;el('end').value=last;el('cls').value='';el('src').value=''}
+function clearFilterFields(){el('explorerControls').reset();el('queueVisibility').value=el('queueDefault').value;drillMonth='';openMonths.clear();el('start').value=first;el('end').value=last;el('cls').value='';el('src').value=''}
 
-function redraw(){currentPage=0;render()}
+function redraw(){currentPage=0;taskPage=0;render()}
 function td(n){return '<td title="'+exact(n)+'">'+compact(n)+'</td>'}
 function monthName(m){return new Intl.DateTimeFormat('en',{month:'short',year:'2-digit',timeZone:'UTC'}).format(new Date(m+'-01T00:00Z'))}
 function spanMonths(a,b){const result=[];for(let d=new Date(a.slice(0,7)+'-01T00:00Z');d.toISOString().slice(0,7)<=b.slice(0,7);d.setUTCMonth(d.getUTCMonth()+1))result.push(d.toISOString().slice(0,7));return result}
@@ -171,24 +811,110 @@ const openMonths=new Set();
 let tokenDetail=false;
 function percent(n,d){return d && Number.isFinite(n/d)?(100*n/d).toFixed(2)+'%':'—'}
 function amountRange(lo,hi,format){const a=format(lo),b=format(hi);return a===b?a:a+'–'+b}
-function spendRollup(target,prices){
- const actual=prices[0],alternatives=prices.length>1?prices.slice(1):[actual];
- target[0]+=actual;
- if(prices.length>1){target[1]+=actual-Math.max(...alternatives);target[2]+=actual-Math.min(...alternatives)}
+// Costs include every priced call. Trial deltas use only matched calls, with
+// the same scope option applied across all selected dates for each task.
+class Spend{
+ calls=0; missing=0; unmatched=0; main=0; excludedMain=0;
+ recorded=new Map(); policy=new Map();
+ amount=0; excludedCost=0; lowSum=0; highSum=0;
+ constructor(task){this.trials=task?.flag?Array(task.trials.length).fill(0):[]}
+ get cost(){return this.calls&&this.calls===this.missing?NaN:this.amount}
+ get base(){return this.cost-this.excludedCost}
+ get comparable(){return Number.isFinite(this.cost)&&(!this.main||this.main>this.excludedMain)}
+ get low(){return this.comparable?this.lowSum:NaN}
+ get high(){return this.comparable?this.highSum:NaN}
+ get partial(){return this.missing>0||this.unmatched>0}
+ count(map,model,n){map.set(model,(map.get(model)||0)+n)}
+ addDay(task,day){
+  const [cost,...options]=task.pricesByDay[day],calls=task.days[day][0],gap=task.gaps?.[day];
+  this.calls+=calls;
+  this.amount+=cost??0;
+  if(gap){
+   for(const [model,n] of Object.entries(gap.recorded)){
+    this.count(this.recorded,model,n);
+    this.missing+=n;
+   }
+   for(const [model,n] of Object.entries(gap.policy))this.count(this.policy,model,n);
+   this.unmatched+=gap.unmatched;
+   this.excludedCost+=gap.excludedCost;
+  }else if(cost===null){
+   this.count(this.recorded,task.m||'Unknown model',calls);
+   this.missing+=calls;
+  }
+  if(!task.flag)return;
+  const main=task.mainByDay?task.mainByDay[day]||0:calls;
+  this.main+=main;
+  this.excludedMain+=gap?.excludedMain??(options.includes(null)?main:0);
+  if(cost!==null&&!options.includes(null))add(this.trials,options);
+  this.lowSum=this.amount-this.excludedCost-Math.max(...this.trials);
+  this.highSum=this.amount-this.excludedCost-Math.min(...this.trials);
+ }
+ merge(other){
+  for(const key of ['calls','missing','unmatched','main','excludedMain','amount','excludedCost','lowSum','highSum'])this[key]+=other[key];
+  for(const key of ['recorded','policy'])for(const [model,n] of other[key])this.count(this[key],model,n);
+  return this;
+ }
+}
+function eventSpend(events){
+ const spend=new Spend();
+ for(const e of events){
+  spend.calls++;
+  if(Number.isFinite(e.cost))spend.amount+=e.cost;
+  else{spend.missing++;spend.count(spend.recorded,e.unpriced||e.model,1)}
+ }
+ return spend;
+}
+function taskSpend(task,include){
+ const prices=new Spend(task);
+ for(const day of Object.keys(task.days))if(include(day))prices.addDay(task,day);
+ return prices;
+}
+function partialMark(partial,value){
+ return partial&&Number.isFinite(value)?' <span class="partial-price">Partial</span>':'';
+}
+function estimate(value,partial){
+ return Number.isFinite(value)?usd(value)+(partial?partialMark(true,value):' est.'):'Unavailable';
+}
+function pricingWarning(spend,scope='',savings=true){
+ const {calls,missing,unmatched,recorded,policy}=spend;
+ if(!missing&&(!savings||!unmatched))return '';
+ const list=map=>[...map].sort((a,b)=>b[1]-a[1]||a[0].localeCompare(b[0]))
+  .map(([m,n])=>'<code>'+escapeText(m||'Unknown model')+'</code> ('+quantity(n,'call')+')').join(', ');
+ const label=missing===calls?'No priced calls':unmatched&&!missing&&!spend.comparable?'Savings unavailable':'Partial pricing';
+ let lines='';
+ if(missing)lines+='<p>'+exact(missing)+' of '+quantity(calls,'call')+' excluded from '+(savings?'cost and savings':'cost')+
+  '. Missing rates for '+list(recorded)+'.</p>';
+ if(savings&&unmatched)lines+='<p>'+quantity(unmatched,missing?'additional call':'call')+
+  ' excluded from savings only. Missing policy rates for '+list(policy)+'.'+
+  (spend.comparable?' The savings estimate uses '+usd(spend.base)+' of recorded cost.':'')+'</p>';
+ return '<aside class="price-warning"><strong>'+escapeText(scope?scope+' · ':'')+label+'</strong>'+lines+
+  '<p>Token counts include all calls.</p></aside>';
+}
+function savingsLabel(spend){
+ const label=spend.high<0?'Potential increase':spend.low<0?'Potential change':'Potential savings';
+ return label+(spend.partial&&spend.comparable?' · Partial':'');
+}
+function potential(spend){
+ return spend.high<0?amountRange(-spend.high,-spend.low,usd):amountRange(spend.low,spend.high,usd);
+}
+function savingsNote(spend){
+ if(!spend.comparable)return 'No comparable prices';
+ return spend.base?amountRange(spend.high<0?-spend.high:spend.low,spend.high<0?-spend.low:spend.high,n=>percent(n,spend.base))+
+  (spend.partial?' of matched cost':' of estimated cost'):'No estimated spend';
 }
 function monthlyTable(months,monthly,timeline,metric,series){
  if(!months.length)return '<p class="empty">No months in this selection.</p>';
- const spendPeak=Math.max(1,...months.map(m=>timeline.get(m).money[0]).filter(Number.isFinite));
+ const spendPeak=Math.max(1,...months.map(m=>timeline.get(m).money.cost).filter(Number.isFinite));
  const tokenPeak=Math.max(1,...months.map(m=>metric(monthly.get(m))));
  const tokenLabel=showReads?'Tokens incl. cache reads':'Tokens excl. cache reads';
- const meter=(n,color)=>'<div class="cash-track" aria-hidden="true"><i style="width:'+(Number.isFinite(n)?100*n/spendPeak:0)+'%;background:'+color+'"></i></div>';
+ const meter=(n,color)=>'<div class="cash-track" aria-hidden="true"><i style="width:'+(Number.isFinite(n)?100*Math.max(n,0)/spendPeak:0)+'%;background:'+color+'"></i></div>';
  function cells(v,money,monthCost,sub){
-  const [cost,lo,hi]=money;
+  const {cost,low:lo,high:hi}=money;
   const hint=series.map(([label,fn])=>label+' '+exact(fn(v))).join(', ');
   const tokenBar=series.map(([,fn,color])=>'<i style="width:'+100*fn(v)/tokenPeak+'%;background:var(--'+color+')"></i>').join('');
-  const pct=x=>percent(x,cost);
-  return '<td class="monthly-cost">'+usd(cost)+(sub?' <small>'+percent(cost,monthCost)+' of month</small>':'')+meter(cost,'#2c655c')+'</td>'+
-   '<td class="monthly-save">'+amountRange(lo,hi,usd)+' <small>'+amountRange(lo,hi,pct)+'</small>'+meter(lo,'#76ae97')+'</td>'+
+  const pct=x=>percent(x,money.base);
+  return '<td class="monthly-cost">'+usd(cost)+partialMark(money.missing,cost)+(sub?' <small>'+percent(cost,monthCost)+' of month</small>':'')+meter(cost,'#2c655c')+'</td>'+
+   '<td class="monthly-save">'+(lo<0?savingsText(money):amountRange(lo,hi,usd))+partialMark(money.partial,lo)+' <small>'+amountRange(lo,hi,pct)+'</small>'+meter(lo,'#76ae97')+'</td>'+
    '<td class="monthly-tokens" title="'+escapeText(hint)+'"><span title="'+exact(metric(v))+'">'+compact(metric(v))+'</span><span class="track" aria-hidden="true">'+tokenBar+'</span></td>';
  }
  let html='<table class="time-table"><thead><tr><th scope="col">Month / task type</th><th scope="col">Estimated cost</th><th scope="col">Potential savings</th><th scope="col">'+tokenLabel+'</th></tr></thead>';
@@ -197,9 +923,9 @@ function monthlyTable(months,monthly,timeline,metric,series){
   const name=monthName(m),id='month-types-'+m;
   html+='<tbody><tr class="month-summary"><th scope="row"><button class="month" data-month="'+m+'" aria-label="Filter to '+name+'">'+name+'</button>';
   if(types.size)html+='<button class="month-toggle" data-expand="'+m+'" aria-expanded="'+expanded+'" aria-controls="'+id+'" aria-label="Show or hide task types for '+name+'"><span aria-hidden="true">'+(expanded?'▾':'▸')+'</span> Task types</button>';
-  html+='</th>'+cells(monthly.get(m),money,money[0],false)+'</tr></tbody><tbody class="month-types" id="'+id+'"'+(expanded?'':' hidden')+'>';
-  for(const [k,g] of [...types].sort((a,b)=>b[1].money[0]-a[1].money[0]||a[0].localeCompare(b[0]))){
-   html+='<tr><th scope="row"><button data-month="'+m+'" data-month-type="'+escapeText(k)+'" aria-label="Open review queue for '+escapeText(k)+' in '+name+'">'+escapeText(title(k))+'</button></th>'+cells(g.tokens,g.money,money[0],true)+'</tr>';
+  html+='</th>'+cells(monthly.get(m),money,money.cost,false)+'</tr></tbody><tbody class="month-types" id="'+id+'"'+(expanded?'':' hidden')+'>';
+  for(const [k,g] of [...types].sort((a,b)=>b[1].money.cost-a[1].money.cost||a[0].localeCompare(b[0]))){
+   html+='<tr><th scope="row"><button data-month="'+m+'" data-month-type="'+escapeText(k)+'" aria-label="Open review queue for '+escapeText(k)+' in '+name+'">'+escapeText(title(k))+'</button></th>'+cells(g.tokens,g.money,money.cost,true)+'</tr>';
   }
   html+='</tbody>';
  }
@@ -207,39 +933,39 @@ function monthlyTable(months,monthly,timeline,metric,series){
 }
 function render(){
  selectedStart=el('start').value||first;selectedEnd=el('end').value||last;
+ describeMode();
  const start=selectedStart,end=selectedEnd,bad=start>end;
  el('status').textContent=bad?'Choose an end date on or after the start date.':'';
  const months=bad||!first?[]:spanMonths(start<first?first:start,end>last?last:end);
- const portfolio=[0,0,0],summary=zero(),monthly=new Map(months.map(m=>[m,zero()])),classes=new Map();
- const timeline=new Map(months.map(m=>[m,{money:[0,0,0],types:new Map()}]));
+ const portfolio=new Spend(),summary=zero(),monthly=new Map(months.map(m=>[m,zero()])),classes=new Map();
+ const timeline=new Map(months.map(m=>[m,{money:new Spend(),types:new Map()}]));
  byNumber=new Map();queue=[];
  for(const task of tasks){
   if((el('cls').value && task.c!==el('cls').value)||(el('src').value && task.src!==el('src').value))continue;
-  const sum=zero(),monthlyPrices=new Map();
+  const sum=zero(),monthlyPrices=new Map(),prices=new Spend(task);
   for(const [day,val] of Object.entries(task.days)){
    if(day<start||day>end)continue;
    add(sum,val);const m=day.slice(0,7);add(monthly.get(m),val);
-   const amounts=task.pricesByDay[day].map(v=>v===null?NaN:v),typeMap=timeline.get(m).types;
-   if(!typeMap.has(task.c))typeMap.set(task.c,{tokens:zero(),money:[0,0,0],flagged:0});
+   const typeMap=timeline.get(m).types;
+   if(!typeMap.has(task.c))typeMap.set(task.c,{tokens:zero(),money:new Spend(),flagged:0});
    add(typeMap.get(task.c).tokens,val);
-   if(!monthlyPrices.has(m))monthlyPrices.set(m,Array(amounts.length).fill(0));
-   add(monthlyPrices.get(m),amounts);
-   if(!classes.has(task.c))classes.set(task.c,{sum:zero(),money:[0,0,0],count:0,months:new Map()});
+   if(!monthlyPrices.has(m))monthlyPrices.set(m,new Spend(task));
+   monthlyPrices.get(m).addDay(task,day);
+   prices.addDay(task,day);
+   if(!classes.has(task.c))classes.set(task.c,{sum:zero(),money:new Spend(),count:0,months:new Map()});
    const g=classes.get(task.c);if(!g.months.has(m))g.months.set(m,zero());
    add(g.months.get(m),val);
   }
   if(!sum[0])continue;
   const g=classes.get(task.c);if(!task.unattributed)g.count++;add(g.sum,sum);add(summary,sum);
-  const prices=Array(task.flag?1+task.trials.length:1).fill(0);
   for(const [m,amounts] of monthlyPrices){
-   add(prices,amounts);
    const group=timeline.get(m);
    const type=group.types.get(task.c);
-   if(task.flag)type.flagged++;
-   spendRollup(group.money,amounts);spendRollup(type.money,amounts);
+   if(task.flag&&amounts.main)type.flagged++;
+   group.money.merge(amounts);type.money.merge(amounts);
   }
-  spendRollup(portfolio,prices);spendRollup(g.money,prices);
-  const item={task,sum,prices};byNumber.set(task.n,item);if(task.flag)queue.push(item);
+  portfolio.merge(prices);g.money.merge(prices);
+  const item={task,sum,prices};byNumber.set(task.n,item);if(inReviewQueue(task,prices))queue.push(item);
  }
  if(!el('summary').hidden){
   renderSummary(summary,portfolio,monthly,timeline,[...classes.values()].reduce((n,g)=>n+g.count,0));
@@ -247,16 +973,18 @@ function render(){
  }
  sortQueue();
  const context=summary[1]+writes(summary)+summary[4],rate=context?(100*summary[4]/context).toFixed(1)+'%':'—';
- const [base,lo,hi]=portfolio;
- const pct=(value)=>percent(value,base);
+ const {cost,base,low:lo,high:hi}=portfolio;
+ el('typePricing').innerHTML=pricingWarning(portfolio);
  const cards=[
-  ['Estimated cost',usd(base),'Policy trial: '+amountRange(base-hi,base-lo,usd)],
-  ['Potential savings',amountRange(lo,hi,usd),Number.isNaN(base)?'Incomplete price coverage':base?amountRange(lo,hi,pct)+' of estimated cost':'No selected spend'],
+  [portfolio.missing&&Number.isFinite(cost)?'Estimated cost · Partial':'Estimated cost',usd(cost),
+   (portfolio.partial?'Matched trial':'Policy trial')+' · '+amountRange(base-hi,base-lo,usd)],
+  [savingsLabel(portfolio),potential(portfolio),savingsNote(portfolio)],
   ['Total token spend',compact(total(summary)),exact(total(summary))+' incl. cache reads'],
   ['Tokens excl. cache reads',compact(excl(summary)),exact(excl(summary))+' tokens']
  ];
  el('cards').innerHTML=cards.map(([label,value,note])=>'<div class="card"><span>'+label+'</span><strong>'+value+'</strong><small>'+note+'</small></div>').join('');
- el('cacheSummary').textContent=exact([...classes.values()].reduce((n,g)=>n+g.count,0))+' tasks · '+exact(summary[0])+' model calls · '+compact(writes(summary))+' cache writes ('+compact(summary[2])+' at 5 min, '+compact(summary[3])+' at 1 hr) · '+compact(summary[4])+' cache reads ('+rate+' of input context)';
+ const unknownTTL=allCalls.reduce((n,e)=>n+(byNumber.has(e.task??0)&&inPeriod(e.ts)?unknownWrites(e):0),0);
+ el('cacheSummary').textContent=exact([...classes.values()].reduce((n,g)=>n+g.count,0))+' tasks · '+exact(summary[0])+' model calls · '+compact(writes(summary))+' cache writes ('+compact(summary[2]-unknownTTL)+' at 5 min, '+compact(summary[3])+' at 1 hr'+(unknownTTL?', '+compact(unknownTTL)+' unknown, priced at 5 min':'')+') · '+compact(summary[4])+' cache reads ('+rate+' of input context)';
  el('excluded').setAttribute('aria-pressed',String(!showReads));el('all').setAttribute('aria-pressed',String(showReads));
  const series=[['Input',v=>v[1],'input'],['Cache writes',writes,'write'],...(showReads?[['Cache reads',v=>v[4],'read']]:[]),['Output',v=>v[5],'out']];
  el('key').innerHTML=series.map(([k,,color])=>'<span style="--k:var(--'+color+')">'+k+'</span>').join('');
@@ -266,8 +994,9 @@ function render(){
  el('typeColumns').innerHTML=(tokenDetail?['Type','Tasks','Monthly trend','Input','Cache writes','Cache reads','Output','Excl. reads']:['Type','Tasks','Est. cost','Cost share','Potential savings','Savings %','Total tokens','Excl. reads']).map(c=>'<th scope="col">'+c+'</th>').join('');
  el('costView').setAttribute('aria-pressed',String(!tokenDetail));el('tokenView').setAttribute('aria-pressed',String(tokenDetail));
  el('typesBody').innerHTML=entries.map(([k,g])=>{const v=g.sum;const spark=months.map(m=>{const n=metric(g.months.get(m)||zero());return '<i title="'+monthName(m)+' · '+exact(n)+'" style="height:'+(n?Math.max(2,22*n/peak):0)+'px"></i>'}).join('');
- return '<tr><td><button class="type" data-type="'+escapeText(k)+'">'+escapeText(title(k))+'</button></td><td>'+g.count+'</td>'+(tokenDetail?'<td><span class="trendcell">'+spark+'</span></td>'+td(v[1])+td(writes(v))+td(v[4])+td(v[5]):'<td>'+usd(g.money[0])+'</td><td>'+percent(g.money[0],base)+'</td><td>'+amountRange(g.money[1],g.money[2],usd)+'</td><td>'+amountRange(g.money[1],g.money[2],x=>percent(x,g.money[0]))+'</td>'+td(total(v)))+td(excl(v))+'</tr>'}).join('')||'<tr><td colspan="8" class="empty">No matching tasks. Change the filters.</td></tr>';
+ return '<tr><td><button class="type" data-type="'+escapeText(k)+'">'+escapeText(title(k))+'</button></td><td>'+g.count+'</td>'+(tokenDetail?'<td><span class="trendcell">'+spark+'</span></td>'+td(v[1])+td(writes(v))+td(v[4])+td(v[5]):'<td>'+usd(g.money.cost)+partialMark(g.money.missing,g.money.cost)+'</td><td>'+percent(g.money.cost,cost)+'</td><td>'+(g.money.low<0?savingsText(g.money):amountRange(g.money.low,g.money.high,usd))+partialMark(g.money.partial,g.money.low)+'</td><td>'+amountRange(g.money.low,g.money.high,x=>percent(x,g.money.base))+'</td>'+td(total(v)))+td(excl(v))+'</tr>'}).join('')||'<tr><td colspan="8" class="empty">No matching tasks. Change the filters.</td></tr>';
  drawQueue();
+ if(pane==='tasks')renderExplorer();
 }
 function flagReason(reason){
  const modelLimit=/^(claude-\S+) is above the (\w+) tier a (.+) task needs$/.exec(reason);
@@ -286,9 +1015,12 @@ function actualConfig(t){
  return t.observed.map(([model,effort,share])=>'<div class="config"><b>'+escapeText(model)+'</b><span>'+(effort==='unset'?'Effort unrecorded':escapeText(effort)+' effort')+'</span>'+(t.observed.length>1?'<small>'+Number((share*100).toFixed(1))+'% of main-thread tokens</small>':'')+'</div>').join('');
 }
 function trialConfig(t,prices){
- return t.trials.map(([size,model,effort],i)=>'<div class="config">'+(size?'<small>If '+escapeText(size)+'</small>':'')+'<b>'+escapeText(model)+'</b><span>'+escapeText(effort)+' effort</span><strong class="cost-est trial-est">'+usd(prices[i+1])+' est.</strong></div>').join('');
+ const baseline=prices.unmatched&&prices.comparable?'<small>Compared with '+usd(prices.base)+' on matched calls</small>':'';
+ return t.trials.map(([size,model,effort],i)=>'<div class="config">'+(size?'<small>If '+escapeText(size)+'</small>':'')+
+  '<b>'+escapeText(model)+'</b><span>'+escapeText(effort)+' effort</span><strong class="cost-est trial-est">'+
+  estimate(prices.comparable?prices.trials[i]:NaN,prices.partial)+'</strong></div>').join('')+baseline;
 }
-function lowSavings(item){return item.prices[0]-Math.max(...item.prices.slice(1))}
+function lowSavings(item){return item.prices.low}
 function compareSavings(a,b,order){
  const x=lowSavings(a),y=lowSavings(b);
  if(!Number.isFinite(x)||!Number.isFinite(y))return Number.isFinite(y)-Number.isFinite(x);
@@ -304,7 +1036,10 @@ function usd(n){
  return new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'}).format(n/1e9);
 }
 function savingsText(prices){
- const lo=prices[0]-Math.max(...prices.slice(1)),hi=prices[0]-Math.min(...prices.slice(1));
+ const {low:lo,high:hi}=prices;
+ if(!prices.comparable)return 'Unavailable';
+ if(hi<0)return amountRange(-hi,-lo,usd)+' increase';
+ if(lo<0)return usd(-lo)+' increase to '+usd(hi)+' savings';
  return lo===hi?usd(lo):usd(lo)+' to '+usd(hi);
 }
 function updateQueueContext(){
@@ -314,7 +1049,8 @@ function updateQueueContext(){
  origin.textContent=drillMonth?'From '+drillOrigin+' › '+longMonth(drillMonth)+' › '+title(cls):'';
  origin.hidden=!drillMonth;
  el('queueSelection').textContent=filtered?[selectedStart+' to '+selectedEnd+' UTC',cls?title(cls):'All task types',src?'Source · '+src:'All label sources'].join(' · '):'All dates · All task types · All label sources';
- el('clearQueueFilters').disabled=!filtered&&el('period').value==='all';
+ if(Number.isFinite(preferences.confidence))el('queueSelection').textContent+=' · Confidence ≥ '+preferences.confidence+' (Settings)';
+ el('clearQueueFilters').disabled=!filtered&&el('period').value==='all'&&(pane!=='queue'||el('queueVisibility').value===el('queueDefault').value);
 }
 function focusQueue(){
  showPane('queue');
@@ -324,26 +1060,20 @@ function focusQueue(){
 function drawQueue(){
  updateQueueContext();
  const from=currentPage*pageSize,end=Math.min(from+pageSize,queue.length);
- el('num').textContent=exact(queue.length)+' candidates';
+ const hidden=[...byNumber.values()].filter(item=>item.task.flag&&item.prices.main).length-queue.length;
+ el('num').textContent=quantity(queue.length,'candidate')+(hidden?' · '+exact(hidden)+' hidden by review filter':'');
+ el('queuePricing').innerHTML=pricingWarning(queue.reduce((sum,item)=>sum.merge(item.prices),new Spend()));
  el('rows').innerHTML=queue.slice(from,end).map(({task:t,sum:v,prices})=>{
-  const context=requestContext(t);
+  const context=requestContext(t)+reviewBadge(t);
   const reason=t.why.map(q=>'<li>'+escapeText(flagReason(q))+'</li>').join('');
-  return '<tr><td class="request-cell"><button class="inspect" data-task="'+t.n+'">'+escapeText(t.request)+'</button>'+context+'<small>'+escapeText(title(t.c))+' · '+t.src+' label · '+escapeText(t.date)+'</small></td><td class="actual-cell"><span class="mobile-label">Actually used</span>'+actualConfig(t)+'<strong class="cost-est actual-est">'+usd(prices[0])+' est.</strong><div class="actual-usage"><span>'+exact(total(v))+' total tokens</span><span>Includes '+exact(v[4])+' cache reads</span></div></td><td class="trial-cell"><span class="mobile-label">Policy trial</span>'+trialConfig(t,prices)+'</td><td class="save-cell"><span class="mobile-label">Estimated savings</span>'+savingsText(prices)+'</td><td class="flag-cell"><span class="mobile-label">Why flagged</span><ul>'+reason+'</ul></td><td class="amount" data-label="Cache writes" title="'+exact(writes(v))+'">'+compact(writes(v))+'</td><td class="amount" data-label="Excl. reads" title="'+exact(excl(v))+'">'+compact(excl(v))+'</td></tr>'
+  return '<tr><td class="request-cell"><button class="inspect" data-task="'+t.n+'">'+escapeText(t.request)+'</button>'+context+'<small>'+escapeText(title(t.c))+' · '+t.src+' label · '+escapeText(t.date)+'</small></td><td class="actual-cell"><span class="mobile-label">Actually used</span>'+actualConfig(t)+'<strong class="cost-est actual-est">'+estimate(prices.cost,prices.missing)+'</strong><div class="actual-usage"><span>'+exact(total(v))+' total tokens</span><span>Includes '+exact(v[4])+' cache reads</span></div></td><td class="trial-cell"><span class="mobile-label">Policy trial</span>'+trialConfig(t,prices)+'</td><td class="save-cell"><span class="mobile-label">Estimated savings</span>'+savingsText(prices)+partialMark(prices.partial,prices.low)+'</td><td class="flag-cell"><span class="mobile-label">Why flagged</span><ul>'+reason+'</ul></td><td class="amount" data-label="Cache writes" title="'+exact(writes(v))+'">'+compact(writes(v))+'</td><td class="amount" data-label="Excl. reads" title="'+exact(excl(v))+'">'+compact(excl(v))+'</td></tr>'
  }).join('')||'<tr><td colspan="7" class="empty">No review candidates in this selection.</td></tr>';
  el('page').textContent=queue.length?(from+1)+'–'+end+' of '+exact(queue.length):'0 results';el('prev').disabled=!currentPage;el('next').disabled=end>=queue.length;
-}
-function inspect(n){
- const {task:t,sum:v,prices}=byNumber.get(n);
- const row=(k,val)=>'<dt>'+escapeText(k)+'</dt><dd>'+escapeText(val)+'</dd>';
- el('detailTitle').textContent='Task '+n;
- el('detailBody').innerHTML='<p class="detail-request">“'+escapeText(t.request)+'”</p>'+requestContext(t)+'<p>'+escapeText(title(t.c))+' · '+escapeText(t.s)+' scope · '+t.src+' label</p><h3>Why it was flagged</h3><ul>'+t.why.map(s=>'<li>'+escapeText(s)+'</li>').join('')+'</ul><div class="compare-detail"><div><h3>Actually used</h3>'+actualConfig(t)+'<strong class="cost-est">'+usd(prices[0])+' est.</strong></div><div><h3>Policy trial</h3>'+trialConfig(t,prices)+'</div></div><dl><dt>Estimated savings</dt><dd>'+savingsText(prices)+'</dd>'+row('Class confidence',t.conf.toFixed(2))+'</dl><p class="sub">'+(t.src==='Inherited'?'The rule carried the previous task’s label forward. Check which action the user accepted.':'Label source: '+escapeText(t.labelSource)+'.')+'</p><h3>Selected call dates</h3><p class="sub" id="detailDates"></p><dl>'+[['Calls',v[0]],['Input',v[1]],['Cache writes · 5 min',v[2]],['Cache writes · 1 hr',v[3]],['Cache reads',v[4]],['Output',v[5]],['Tokens excl. reads',excl(v)],['All tokens',total(v)]].map(([k,val])=>row(k,exact(val))).join('')+'</dl><label class="sub">Task ID in the local report<input class="taskid" readonly value="'+escapeText(t.id)+'"></label>';
- el('detailDates').textContent=selectedStart+' through '+selectedEnd+' UTC';
- el('detail').showModal();
 }
 const historyPageSize=20;
 let historyThreads, historyEvents=[], historyOffset=0, historyPeak=0;
 const historyChanges=new Map();
-const historyTasks=new Map(tasks.map(task=>[task.n,task]));
+let historyTasks;
 function historyTask(number){
  if(number==null)return 'Unattributed';
  const task=historyTasks.get(number);
@@ -403,13 +1133,18 @@ function renderHistoryPage(){
   const change=historyChanges.get(index);
   const task=historyTasks.get(event.task);
   const excerpt=change&&task?.request?'<small>'+escapeText(task.request.slice(0,120))+(task.request.length>120?'…':'')+'</small>':'';
-  const eventCell='<td class="event">'+(change?'<b>'+change+'</b><br>':'')+escapeText(historyTask(event.task))+excerpt+'</td>';
+  const owner=escapeText(historyTask(event.task));
+  const link=task?'<button class="task-link" data-task="'+task.n+'">'+owner+'</button>':owner;
+  const amount=event.model?'<small>'+escapeText(event.model)+' · '+usd(event.cost)+'</small>':'';
+  const eventCell='<td class="event">'+(change?'<b>'+change+'</b><br>':'')+link+amount+excerpt+'</td>';
   const width=historyPeak?100*event.context/historyPeak:0;
   const size='<td class="context-size" data-label="Prompt tokens"><b>'+exact(event.context)+'</b><span class="track" aria-hidden="true"><i style="width:'+width+'%;background:var(--teal)"></i></span></td>';
   const tokens=(label,count)=>'<td data-label="'+label+'">'+exact(count)+'</td>';
   const writes=event.cache_write_5m+event.cache_write_1h;
-  const writeCells=event.write_ttl_known===false&&writes
-   ?'<td colspan="2" data-label="Cache writes">'+exact(writes)+' <small>Duration unknown</small></td>'
+  const unknown=unknownWrites(event);
+  const writeCells=unknown
+   ?'<td colspan="2" data-label="Cache writes">'+exact(writes)+' <small>Duration unknown for '+exact(unknown)+
+    (unknown<writes?' · 5 min '+exact(event.cache_write_5m-unknown)+' · 1 hr '+exact(event.cache_write_1h):'')+'</small></td>'
    :tokens('5-min writes',event.cache_write_5m)+tokens('1-hour writes',event.cache_write_1h);
   const cells=tokens('Uncached input',event.input)+tokens('Cache reads',event.cache_read)+writeCells;
   return '<tr '+rowId+(change?' class="boundary"':'')+'>'+time+eventCell+size+cells+'</tr>';
@@ -421,20 +1156,20 @@ function renderHistoryPage(){
 }
 let rawHistory,lastHistoryWindow;
 function renderHistory(){
- const windowKey=[el('period').value,selectedStart,selectedEnd].join('/');
+ const windowKey=JSON.stringify([el('period').value,selectedStart,selectedEnd,...selectedProjects]);
  if(lastHistoryWindow===windowKey)return;
  lastHistoryWindow=windowKey;
- if(!rawHistory)rawHistory=JSON.parse(el('context-history-data').textContent);
  const select=el('historyThread'),selected=select.value,all=el('period').value==='all';
- historyThreads=all?rawHistory.threads:rawHistory.threads.map(thread=>({...thread,
+ historyThreads=all?rawHistory.threads.filter(t=>t.events.length):rawHistory.threads.map(thread=>({...thread,
   events:thread.events.filter(e=>e.ts.slice(0,10)>=selectedStart&&e.ts.slice(0,10)<=selectedEnd)})).filter(t=>t.events.length);
  select.replaceChildren();
  el('historyContent').hidden=!historyThreads.length;
  if(!rawHistory.available||!historyThreads.length){
-  el('historyStatus').textContent=rawHistory.available?'No calls or compactions were recorded for this period.':'This report predates context history. Run the local scan again and rebuild the dashboard.';
+  el('historyStatus').textContent=rawHistory.available?'No calls or compactions in this selection.'+projectCoverage(true):'This report predates context history. Run the local scan again and rebuild the dashboard.';
   return;
  }
  el('historyStatus').textContent=all?'All scanned dates · All task types and label sources':selectedStart+' through '+selectedEnd+' UTC · All task types and label sources';
+ if(rawHistory.omitted?.length)el('historyStatus').textContent+='.'+projectCoverage(true);
  for(const thread of historyThreads){
   const date=thread.events[0]?.ts.slice(0,10);
   select.add(new Option(thread.label+(date?' · '+date:''),String(thread.n)));
@@ -453,7 +1188,8 @@ el('historyJump').onchange=()=>{
 };
 el('historyPrevious').onclick=()=>moveHistoryPage(-1);
 el('historyNext').onclick=()=>moveHistoryPage(1);
-const monthlyReviews=JSON.parse(el('monthly-reviews').textContent);
+const reportMonths=JSON.parse(el('monthly-reviews').textContent);
+let monthlyReviews=reportMonths;
 const reviewMonths=Object.keys(monthlyReviews).sort().reverse();
 function longMonth(month){
  return new Intl.DateTimeFormat('en',{month:'long',year:'numeric',timeZone:'UTC'}).format(new Date(month+'-01T00:00Z'));
@@ -464,12 +1200,12 @@ function periodLabel(period){
 }
 function usageComparison(current,previous){
  const metrics=[
-  ['Estimated cost',t=>reviewDollars(t.cost)],
+  ['Estimated cost',t=>reviewDollars(t.cost)+partialMark(t.unpriced,t.cost)],
   ['Active tasks',t=>exact(t.tasks)],
   ['All tokens',t=>exact(t.input+t.output+t.cache_read+t.cache_write_5m+t.cache_write_1h)],
   ['Cache reads',t=>exact(t.cache_read)],
   ['Cache writes',t=>exact(t.cache_write_5m+t.cache_write_1h)],
-  ['Potential savings¹',t=>reviewDollars(t.savings)]
+  ['Potential savings¹',t=>(t.savings<0?reviewDollars(-t.savings)+' increase':reviewDollars(t.savings))+partialMark(t.unpriced||t.unpriced_trials,t.savings)]
  ];
  const cell=(period,fmt)=>period.totals.calls?fmt(period.totals):'—';
  const rows=metrics.map(([name,fmt])=>'<tr><th scope="row">'+name+'</th><td>'+cell(current,fmt)+'</td><td>'+cell(previous,fmt)+'</td></tr>').join('');
@@ -482,7 +1218,7 @@ function typeChanges(current,previous){
  const entries=Array.from(kinds,kind=>{
   const now=current.types[kind],before=previous.types[kind];
   const currentCost=now?now.cost:0,previousCost=before?before.cost:0;
-  const difference=comparable&&Number.isFinite(currentCost)&&Number.isFinite(previousCost)?currentCost-previousCost:null;
+  const difference=comparable&&!now?.unpriced&&!before?.unpriced&&Number.isFinite(currentCost)&&Number.isFinite(previousCost)?currentCost-previousCost:null;
   return {kind,now,before,difference};
  });
  entries.sort((a,b)=>{
@@ -495,7 +1231,7 @@ function typeComparison(current,previous){
  const entries=typeChanges(current,previous);
  if(!entries.length)return '<p class="sub">No task types with recorded calls.</p>';
  let finding='';
- if(Number.isFinite(entries[0].difference)&&Number.isFinite(current.totals.cost)&&Number.isFinite(previous.totals.cost)){
+ if(Number.isFinite(entries[0].difference)&&!current.totals.unpriced&&!previous.totals.unpriced&&Number.isFinite(current.totals.cost)&&Number.isFinite(previous.totals.cost)){
   const change=current.totals.cost-previous.totals.cost;
   const share=previous.totals.cost?' ('+percent(Math.abs(change),previous.totals.cost)+')':'';
   const net=change?'Estimated spend '+(change>0?'rose ':'fell ')+reviewDollars(Math.abs(change))+share+'.':'Estimated spend was unchanged.';
@@ -505,9 +1241,9 @@ function typeComparison(current,previous){
  }
  function costCell(period,type){
   if(!type)return period.totals.calls?'No recorded calls':'—';
-  const average=type.tasks&&Number.isFinite(type.cost)?reviewDollars(type.cost/type.tasks)+' per task':'';
+  const average=type.tasks&&!type.unpriced&&Number.isFinite(type.cost)?reviewDollars(type.cost/type.tasks)+' per task':'';
   const count=type.tasks===1?'1 task':exact(type.tasks)+' tasks';
-  return reviewDollars(type.cost)+'<small>'+count+(average?' · '+average:'')+'</small>';
+  return reviewDollars(type.cost)+partialMark(type.unpriced,type.cost)+'<small>'+count+(average?' · '+average:'')+'</small>';
  }
  const rows=entries.map(({kind,now,before,difference})=>{
   const change=Number.isFinite(difference)?(difference>0?'+':'')+reviewDollars(difference):'—';
@@ -515,15 +1251,39 @@ function typeComparison(current,previous){
  });
  return finding+'<table><thead><tr><th>Task type</th><th>'+periodLabel(current)+'</th><th>'+periodLabel(previous)+'</th><th>Cost change</th></tr></thead><tbody>'+rows.join('')+'</tbody></table>';
 }
+// Build each link from precisely the main calls and review state the destination queue will use.
+function pendingOpportunities(start,end){
+ const groups=new Map();
+ for(const task of tasks){
+  if(!task.flag)continue;
+  const pricesByMonth=new Map();
+  for(const day of Object.keys(task.days)){
+   if(day<start||day>end)continue;
+   const month=day.slice(0,7);
+   if(!pricesByMonth.has(month))pricesByMonth.set(month,new Spend(task));
+   pricesByMonth.get(month).addDay(task,day);
+  }
+  for(const [month,prices] of pricesByMonth){
+   if(!inReviewQueue(task,prices,'opportunities'))continue;
+   const kind=task.c,key=month+':'+kind;
+   if(!groups.has(key))groups.set(key,{month,kind,amount:0,flagged:0,partial:false});
+   const group=groups.get(key);
+   group.amount+=prices.low;
+   group.flagged++;
+   group.partial||=prices.partial;
+  }
+ }
+ return [...groups.values()].sort((a,b)=>b.amount-a.amount||a.month.localeCompare(b.month)||a.kind.localeCompare(b.kind));
+}
 function reviewTrials(current){
- const opportunities=Object.entries(current.types).filter(([,type])=>type.flagged&&Number.isFinite(type.savings)&&type.savings>0)
-  .sort(([left,a],[right,b])=>b.savings-a.savings||left.localeCompare(right)).slice(0,3);
- if(!opportunities.length)return '<p class="sub review-note">No task type has a positive savings estimate with complete trial pricing in this period.</p>';
- return '<ol class="trial-list">'+opportunities.map(([kind,type])=>'<li><button type="button" data-review-type="'+escapeText(kind)+'">'+
-  escapeText(title(kind))+'</button> · '+reviewDollars(type.savings)+' potential<small class="sub"> · '+exact(type.flagged)+' flagged '+(type.flagged===1?'task':'tasks')+'</small></li>').join('')+'</ol>';
+ const opportunities=pendingOpportunities(current.start,current.end).slice(0,3);
+ if(!opportunities.length)return '<p class="sub review-note">No pending trials with positive estimated savings in this period.</p>';
+ return '<ol class="trial-list">'+opportunities.map(({kind,amount,partial,flagged})=>'<li><button type="button" data-review-type="'+escapeText(kind)+'">'+
+  escapeText(title(kind))+'</button> · '+usd(amount)+' potential'+partialMark(partial,amount)+'<small class="sub"> · '+quantity(flagged,'pending task')+'</small></li>').join('')+'</ol>';
 }
 function renderMonth(){
  const month=el('reviewMonth').value,review=monthlyReviews[month];
+ el('monthPricing').replaceChildren();
  el('monthContent').hidden=!review;
  if(!review){el('monthlyDates').textContent='No months are available in this report.';el('monthlyCoverage').textContent='';return}
  const {current,previous}=review;
@@ -533,34 +1293,36 @@ function renderMonth(){
   const name=longMonth(p.start.slice(0,7));
   if(p.coverage==='empty')notes.push(name+' has no recorded calls in this window.');
   else if(p.coverage==='partial')notes.push(name+' has partial report coverage.');
-  if(p.totals.unpriced||p.totals.unpriced_trials)notes.push(name+' has missing prices. Affected estimates are unavailable.');
+  if(p.totals.unpriced||p.totals.unpriced_trials){
+   // Keep model names local. Only aggregate counts enter optional monthly commentary.
+   const spend=new Spend();
+   for(const task of tasks)spend.merge(taskSpend(task,d=>d>=p.start&&d<=p.end));
+   el('monthPricing').insertAdjacentHTML('beforeend',pricingWarning(spend,name));
+  }
  }
  if(current.coverage!=='observed'||previous.coverage!=='observed')notes.push('Cost changes need two comparable periods.');
- if(review.as_of===current.end)notes.push('The scan day may be incomplete.');
+ if(review.as_of===current.end)notes.push('Month to date · The scan day may be incomplete.'+
+  (Number.isFinite(scanTime)?' Scanned at '+new Date(scanTime).toISOString().slice(11,16)+' UTC.':'')+
+  ' The comparison window includes the full final day of the previous period.');
  el('monthlyCoverage').textContent=notes.join(' ');
  el('monthMetrics').innerHTML=usageComparison(current,previous);
  el('monthDrivers').innerHTML=typeComparison(current,previous);
  el('monthTrials').innerHTML=reviewTrials(current);
  const narrative=review.narrative;
  el('monthlyComment').hidden=!narrative;
- el('reviewModel').textContent=narrative?'Saved summary · '+narrative.model:'';
+ el('reviewModel').textContent=narrative?'Saved Bedrock commentary · '+narrative.model:'';
  el('monthlyNarrative').textContent=narrative?.text||'';
- el('modelHelp').hidden=Boolean(narrative)||!current.totals.calls;
- el('noNarrativeData').hidden=Boolean(narrative)||Boolean(current.totals.calls);
- el('previewCommand').textContent='python3 -m ccmonitor dashboard --from REPORT_DIR --preview-month '+month;
- el('summaryCommand').textContent='python3 -m ccmonitor dashboard --from REPORT_DIR --summarize-month '+month+' --summary-model MODEL_ID';
+ el('modelHelp').hidden=Boolean(selectedProjects.size)||Boolean(narrative)||!current.totals.calls;
+ el('localNarrative').textContent=monthlyExplanation(current,previous);
+ el('previewCommand').textContent=dashboardCommand('preview',month);
+ el('summaryCommand').textContent=dashboardCommand('summary',month);
 }
 for(const month of reviewMonths)el('reviewMonth').add(new Option(longMonth(month),month));
 el('reviewMonth').value=reviewMonths.find(m=>monthlyReviews[m].current.totals.calls)||reviewMonths[0]||'';
-el('reviewMonth').onchange=()=>{
- const month=el('reviewMonth').value;
- if(el('period').value!=='all'&&recordedMonths.includes(month))applyPeriod(month);
- else if(el('period').value!=='all')applyPeriod('all');
- redraw();renderMonth();
-};
+el('reviewMonth').onchange=renderMonth;
 const recordedMonths=[...new Set(days.map(day=>day.slice(0,7)))];
 for(const month of recordedMonths)el('period').add(new Option(longMonth(month),month));
-let pane='queue',summaryReturn;
+let pane='overview';
 function monthWindow(month){
  const lastDay=new Date(month+'-01T00:00Z');
  lastDay.setUTCMonth(lastDay.getUTCMonth()+1,0);
@@ -568,10 +1330,10 @@ function monthWindow(month){
 }
 function applyPeriod(period){
  el('period').value=period;
- const [start,end]=period==='all'?[first,last]:monthWindow(period);
+ const [start,end]=period==='all'?[first,last]:quickPeriods[period]?[shiftDay(scanDay,1-quickPeriods[period]),scanDay]:monthWindow(period);
  el('start').value=start;el('end').value=end;
  el('period').querySelector('[value=custom]')?.remove();
- if(period!=='all'&&monthlyReviews[period])el('reviewMonth').value=period;
+ if(period!=='all'&&reportMonths[period])el('reviewMonth').value=period;
 }
 function syncDetailsPeriod(){
  const start=el('start').value||first,end=el('end').value||last,month=start.slice(0,7);
@@ -586,34 +1348,39 @@ function syncDetailsPeriod(){
 }
 function renderSummary(usage,money,monthly,timeline,count){
  const active=[...monthly].filter(([,v])=>v[0]);
- const [cost,low,high]=money;
- const cards=[
-  ['Estimated cost',usage[0]?usd(cost):'—',exact(count)+' active tasks · '+exact(usage[0])+' calls'],
-  ['Potential savings',usage[0]?amountRange(low,high,usd):'—',cost>0&&Number.isFinite(cost)&&Number.isFinite(low)&&Number.isFinite(high)?amountRange(low,high,n=>percent(n,cost))+' of estimated cost':usage[0]&&(!Number.isFinite(cost)||!Number.isFinite(low))?'Incomplete price coverage':'No estimated spend'],
+ const {cost}=money;
+ el('overviewPricing').innerHTML=usageMode()?'':pricingWarning(money);
+ const cards=summaryCards(usage,count,[
+  [money.missing&&Number.isFinite(cost)?'Estimated cost · Partial':'Estimated cost',usage[0]?usd(cost):'—',quantity(count,'active task')+' · '+quantity(usage[0],'call')],
+  [savingsLabel(money),usage[0]?potential(money):'—',savingsNote(money)],
   ['Total tokens',compact(total(usage)),exact(total(usage))+' incl. cache reads']
- ];
- el('metrics').innerHTML=cards.map(([label,value,note])=>'<article class="metric"><h2>'+label+'</h2><strong>'+value+'</strong><small>'+note+'</small></article>').join('');
- const max=Math.max(1,...active.map(([m])=>timeline.get(m).money[0]).filter(Number.isFinite));
+ ]);
+ el('metrics').innerHTML=metricCards(cards);
+ renderFindings(usage,cost);
+ const tokenView=usageMode();
+ const trendValue=(m,v)=>tokenView?total(v):timeline.get(m).money.cost;
+ const max=Math.max(1,...active.map(([m,v])=>trendValue(m,v)).filter(Number.isFinite));
  el('trend').innerHTML=active.map(([m,tokens])=>{
-  const [actual,lo,hi]=timeline.get(m).money;
-  const width=Number.isFinite(actual)?actual/max*100:0,review=monthlyReviews[m];
+  const {cost:actual,low:lo,high:hi,partial}=timeline.get(m).money;
+  const value=trendValue(m,tokens);
+  const width=Number.isFinite(value)?value/max*100:0,review=monthlyReviews[m];
   const coverage=review?.current.coverage==='partial'?' · Partial scan coverage':'';
   const through=review?.as_of?' · Through '+escapeText(review.as_of)+' UTC':'';
-  return '<div class="trend-row"><div class="trend-name"><b>'+longMonth(m)+'</b><strong>'+usd(actual)+'</strong></div><div class="bar" aria-hidden="true"><i style="width:'+width+'%"></i></div><small>'+compact(total(tokens))+' tokens · '+amountRange(lo,hi,usd)+' potential'+coverage+through+'</small></div>';
+  const detail=tokenView?quantity(tokens[0],'call')+' · '+exact(tokens[4])+' cache reads':compact(total(tokens))+' tokens · '+(hi<0?amountRange(-hi,-lo,usd)+' potential increase':amountRange(lo,hi,usd)+' potential')+(partial?' · Incomplete pricing':'');
+  return '<div class="trend-row"><div class="trend-name"><b>'+longMonth(m)+'</b><strong>'+(tokenView?compact(value)+' tokens':usd(actual))+'</strong></div><div class="bar" aria-hidden="true"><i style="width:'+width+'%"></i></div><small>'+detail+coverage+through+'</small></div>';
  }).join('')||'<p class="sub">No recorded calls in this period.</p>';
  const latest=active.at(-1)?.[0];
- el('driver').textContent=latest?spendDriver(latest):'';
+ el('driver').textContent=latest?overviewChange(latest):'';
  el('driver').hidden=!latest;
  el('openMonthlySummary').hidden=!monthlyReviews[latest];
  el('openMonthlySummary').dataset.reviewMonth=latest||'';
- const opportunities=[];
- for(const [month,group] of timeline){
-  for(const [kind,type] of group.types){
-   if(type.flagged&&Number.isFinite(type.money[1])&&type.money[1]>0)opportunities.push({month,kind,amount:type.money[1],flagged:type.flagged});
-  }
- }
- opportunities.sort((a,b)=>b.amount-a.amount||a.month.localeCompare(b.month)||a.kind.localeCompare(b.kind));
- el('opps').innerHTML=opportunities.slice(0,3).map(({month,kind,amount,flagged})=>'<button class="opp" data-month="'+month+'" data-kind="'+escapeText(kind)+'"><b>'+escapeText(title(kind))+'</b><small>'+longMonth(month)+' · '+exact(flagged)+' flagged '+(flagged===1?'task':'tasks')+'</small><strong>'+usd(amount)+' →</strong></button>').join('')||'<p class="sub">No priced policy trials with positive estimated savings in this period.</p>';
+ if(tokenView)usageOpportunities();
+ const increases=tokenView?[]:[...byNumber.values()].filter(({task,prices})=>inReviewQueue(task,prices,'increases'));
+ el('priceIncreases').hidden=!increases.length;
+ if(increases.length)el('priceIncreases').innerHTML='Potential increases · '+quantity(increases.length,'task')+
+  ' · up to '+usd(-increases.reduce((s,item)=>s+item.prices.low,0))+(increases.some(i=>i.prices.partial)?' · Partial':'')+' →';
+ const opportunities=tokenView?[]:pendingOpportunities(selectedStart,selectedEnd);
+ if(!tokenView)el('opps').innerHTML=opportunities.slice(0,3).map(({month,kind,amount,flagged,partial})=>'<button class="opp" data-month="'+month+'" data-kind="'+escapeText(kind)+'"><b>'+escapeText(title(kind))+'</b><small>'+longMonth(month)+' · '+exact(flagged)+' flagged '+(flagged===1?'task':'tasks')+(partial?' · Partial estimate':'')+'</small><strong>'+usd(amount)+' →</strong></button>').join('')||'<p class="sub">No priced policy trials with positive estimated savings are pending in this period.</p>';
  const split=[['Uncached input',usage[1],'input'],['Cache writes',writes(usage),'write'],['Cache reads',usage[4],'read'],['Output',usage[5],'out']];
  el('tokenBar').innerHTML=split.map(([,n,color])=>'<span style="width:'+(total(usage)?100*n/total(usage):0)+'%;background:var(--'+color+')"></span>').join('');
  el('breakdown').innerHTML=split.map(([label,n,color])=>'<span><i class="spot" style="background:var(--'+color+')"></i>'+label+' <b>'+exact(n)+'</b></span>').join('');
@@ -622,6 +1389,7 @@ function spendDriver(month){
  const review=monthlyReviews[month];
  if(!review)return 'Monthly comparison unavailable.';
  const {current,previous}=review;
+ if(current.totals.unpriced||previous.totals.unpriced)return 'Missing prices limit the month-over-month comparison.';
  if(current.coverage!=='observed'||previous.coverage!=='observed'){
   const costs=Object.entries(current.types).filter(([,type])=>Number.isFinite(type.cost)).sort((a,b)=>b[1].cost-a[1].cost);
   const top=Number.isFinite(current.totals.cost)&&costs.length?title(costs[0][0])+' had the highest estimated spend in '+longMonth(month)+'. ':'';
@@ -633,46 +1401,6 @@ function spendDriver(month){
  const {kind,difference:change}=top,format=new Intl.NumberFormat('en-US',{style:'currency',currency:'USD'});
  return title(kind)+' had the largest spend change, '+(change>0?'up ':'down ')+format.format(Math.abs(change))+' for '+current.start+' through '+current.end+' versus '+previous.start+' through '+previous.end+' (UTC).';
 }
-function showPane(next){
- pane=next;
- document.querySelectorAll('[data-pane]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.pane===pane)));
- const panelIds={queue:'review',types:'types',monthly:'monthlyReview',history:'contextHistory'};
- for(const [name,id] of Object.entries(panelIds))el(id).hidden=name!==pane;
- el('detailFilters').hidden=!['queue','types'].includes(pane);
- el('queueSortLabel').hidden=pane!=='queue';
- el('typePortfolio').hidden=el('timeline').hidden=pane!=='types';
- if(pane==='monthly')renderMonth();
- if(pane==='history')renderHistory();
-}
-function enterDetails(trigger,nextPane='queue'){
- summaryReturn={triggerId:trigger.id,period:el('period').value,y:window.scrollY,month:trigger.dataset.month,kind:trigger.dataset.kind};
- el('summary').hidden=true;el('details').hidden=false;
- el('detailsTab').setAttribute('aria-pressed','true');el('summaryTab').setAttribute('aria-pressed','false');
- clearFilterFields();applyPeriod(summaryReturn.month||summaryReturn.period);
- if(summaryReturn.month){
-  el('cls').value=summaryReturn.kind;el('queueSort').value='saveDesc';
-  drillMonth=summaryReturn.month;drillOrigin='Summary';
- }
- if(nextPane==='monthly')el('reviewMonth').value=trigger.dataset.reviewMonth;
- redraw();showPane(nextPane);
- if(nextPane==='monthly')el('narrativeCard').focus();
- else if(summaryReturn.month)focusQueue();
- else el('detailsTab').focus({preventScroll:true});
-}
-function backToSummary(){
- el('details').hidden=true;el('summary').hidden=false;
- el('detailsTab').setAttribute('aria-pressed','false');el('summaryTab').setAttribute('aria-pressed','true');
- clearFilterFields();applyPeriod(summaryReturn.period);redraw();
- const trigger=[...el('opps').querySelectorAll('button')].find(b=>b.dataset.month===summaryReturn.month&&b.dataset.kind===summaryReturn.kind);
- (trigger||(summaryReturn.triggerId&&el(summaryReturn.triggerId))||el('summaryTab')).focus({preventScroll:true});
- window.scrollTo(0,summaryReturn.y);
-}
-el('openMonthlySummary').onclick=e=>enterDetails(e.currentTarget,'monthly');
-el('opps').onclick=e=>{const b=e.target.closest('[data-month][data-kind]');if(b)enterDetails(b)};
-el('detailsTab').onclick=e=>{if(el('details').hidden)enterDetails(e.currentTarget)};
-el('summaryTab').onclick=()=>{if(el('summary').hidden)backToSummary()};
-el('back').onclick=backToSummary;
-document.querySelectorAll('[data-pane]').forEach(button=>button.onclick=()=>showPane(button.dataset.pane));
 el('period').onchange=()=>{
  drillMonth='';
  applyPeriod(el('period').value);redraw();
@@ -684,16 +1412,18 @@ el('monthTrials').onclick=e=>{
  const month=el('reviewMonth').value,{current}=monthlyReviews[month];
  clearFilterFields();
  el('start').value=current.start;el('end').value=current.end;
+ el('queueVisibility').value='opportunities';
  el('cls').value=button.dataset.reviewType;el('queueSort').value='saveDesc';
  syncDetailsPeriod();drillMonth=month;drillOrigin='Monthly review';redraw();focusQueue();
 };
 el('costView').onclick=()=>{tokenDetail=false;render()};el('tokenView').onclick=()=>{tokenDetail=true;render()};
+el('queueVisibility').onchange=redraw;
 el('queueSort').onchange=()=>{currentPage=0;sortQueue();drawQueue()};
 el('filters').onsubmit=e=>e.preventDefault();
 for(const id of ['start','end','cls','src'])el(id).onchange=()=>{drillMonth='';if(id==='start'||id==='end')syncDetailsPeriod();redraw()};
 el('clearQueueFilters').onclick=()=>{
  clearFilterFields();applyPeriod('all');redraw();
- el(pane==='queue'?'queueHeading':'cls').focus({preventScroll:true});
+ el(pane==='queue'?'queueHeading':pane==='tasks'?'taskSearch':'cls').focus({preventScroll:true});
 };
 el('close').onclick=()=>el('detail').close();
 el('excluded').onclick=()=>{showReads=false;render()};el('all').onclick=()=>{showReads=true;render()};
@@ -721,6 +1451,14 @@ el('chart').onclick=e=>{
 };
 el('typesBody').onclick=e=>{const b=e.target.closest('[data-type]');if(b){drillMonth='';el('cls').value=b.dataset.type;redraw();focusQueue()}};
 el('rows').onclick=e=>{const b=e.target.closest('[data-task]');if(b)inspect(Number(b.dataset.task))};
+__INSPECTION_JS__
+__PROJECTS_JS__
+__ORGANIZATION_JS__
+__REVIEWS_JS__
+__TRENDS_JS__
+__SETTINGS_JS__
+__NAVIGATION_JS__
+setProjects([]);
 clearFilterFields();
 render();
 </script></body></html>

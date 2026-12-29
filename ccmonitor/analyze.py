@@ -14,7 +14,7 @@ from __future__ import annotations
 import bisect
 import statistics
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from .parse import Call, Dataset, project_matches
 from .pricing import PriceBook
@@ -25,6 +25,7 @@ BIG_RESULT_TOKENS = 10_000
 CONTEXT_BUCKETS = [(0, 50_000), (50_000, 100_000), (100_000, 200_000), (200_000, 500_000), (500_000, None)]
 TTL_5M = timedelta(minutes=5)
 TTL_1H = timedelta(hours=1)
+GAP_AFTER_5M = "5–60 min gap after a 5m-only write"
 TOP_TIER = ("opus", "fable", "mythos")
 
 
@@ -49,6 +50,14 @@ def tokens_of(c: Call) -> dict:
             "cache_read": u.cache_read, "output": u.output, "thinking": c.thinking_tokens}
 
 
+def rebuild_bound(prev: Call | None, call: Call) -> int | None:
+    """Maximum possible overlap on a large write. None means no comparable candidate."""
+    writes = call.usage.cache_write
+    if prev is None or writes < REBUILD_MIN_TOKENS or call.usage.cache_read >= writes:
+        return None
+    return min(writes, prev.usage.cache_read + prev.usage.cache_write)
+
+
 class Analyzer:
     def __init__(self, ds: Dataset, prices: PriceBook | None = None):
         self.ds = ds
@@ -57,16 +66,25 @@ class Analyzer:
         self.unpriced: dict[str, int] = defaultdict(int)
         if prices:
             for c in ds.calls:
-                k = prices.cost(c.model, c.usage)
+                k = prices.cost(c.model, c.usage, speed=c.speed)
                 if k is None:
-                    self.unpriced[c.model.raw] += 1
+                    self.unpriced[prices.unpriced_label(c.model, speed=c.speed)] += 1
                 self.cost[c.key] = k or {}
         self.chains: dict[str, list[Call]] = defaultdict(list)
+        self.previous: dict[tuple, Call] = {}
         for c in ds.calls:
-            self.chains[c.chain].append(c)
+            # A sidechain record in a main transcript lacks its own thread identity.
+            # Keep its usage, but never compare it to another worker or a main call.
+            if c.is_subagent and c.chain not in ds.agents:
+                continue
+            chain = self.chains[c.chain]
+            prev = chain[-1] if chain else ds.prior.get(c.chain)
+            if prev is not None:
+                self.previous[c.key] = prev
+            chain.append(c)
         self.compacts: dict[str, list[datetime]] = defaultdict(list)
         for e in [*ds.events, *ds.context_events]:  # context_events: edge comparisons only
-            if e.kind == "compact":
+            if e.kind == "compact" and (not e.is_sidechain or e.chain in ds.agents):
                 self.compacts[e.chain].append(e.ts)
         for v in self.compacts.values():
             v.sort()
@@ -129,11 +147,15 @@ class Analyzer:
 
         order = {_bucket_label(lo, hi): i for i, (lo, hi) in enumerate(CONTEXT_BUCKETS)}
         by_ctx = sorted(self._group(bucket), key=lambda r: order.get(r["key"], 99))
-        by_day = sorted(self._group(lambda c: c.ts.astimezone().date().isoformat()), key=lambda r: r["key"])
+
+        def daily(tz):
+            return sorted(self._group(lambda c: c.ts.astimezone(tz).date().isoformat()), key=lambda r: r["key"])
+
         out = {
             "totals": self._sum(calls),
             "range": {"first": calls[0].ts.isoformat(), "last": calls[-1].ts.isoformat()} if calls else None,
-            "by_day": by_day,
+            "by_day": daily(None),  # Preserve the host-local series for existing readers.
+            "by_day_utc": daily(timezone.utc),
             "by_model": self._group(lambda c: c.model.canonical),
             "by_model_endpoint": self._group(lambda c: f"{c.model.canonical} ({c.model.endpoint})"),
             "by_project": self._group(lambda c: c.project),
@@ -148,16 +170,18 @@ class Analyzer:
 
     # ---------- findings ----------
     def cache_rebuilds(self) -> dict:
-        """Calls that rewrote a large cached prefix instead of reading it."""
+        """Large cache writes that could overlap a previous cached prefix."""
         causes: dict[str, dict] = defaultdict(lambda: {"count": 0, "cache_write_tokens": 0, "possibly_reusable_tokens": 0})
         examples = []
         for chain, cs in self.chains.items():
             comp = self.compacts.get(chain, [])
-            before = self.ds.prior.get(chain)
-            pairs = list(zip(([before] if before else []) + cs, cs if before else cs[1:]))
-            for prev, c in pairs:
+            for c in cs:
+                prev = self.previous.get(c.key)
+                if prev is None:
+                    continue
                 cw = c.usage.cache_write
-                if cw < REBUILD_MIN_TOKENS or c.usage.cache_read >= cw:
+                reusable = rebuild_bound(prev, c)
+                if reusable is None:
                     continue
                 gap = c.ts - prev.ts
                 i = bisect.bisect_right(comp, prev.ts)
@@ -168,14 +192,20 @@ class Analyzer:
                 elif c.effort and prev.effort and c.effort != prev.effort:
                     cause = "effort change (coincident)"
                 elif gap > TTL_1H:
-                    cause = "idle > 1h (cache expired)"
-                elif gap > TTL_5M and prev.usage.cache_write_1h == 0:
-                    cause = "idle > 5m on 5m TTL (cache expired)"
+                    cause = "response gap over 1h"
+                elif gap > TTL_5M:
+                    if not prev.usage.cache_write:
+                        cause = "5–60 min gap after no write"
+                    elif prev.unknown_write_tokens == prev.usage.cache_write:
+                        cause = "5–60 min gap after a write of unknown duration"
+                    elif prev.unknown_write_tokens:
+                        cause = "5–60 min gap after a write with partly known durations"
+                    elif prev.usage.cache_write_1h:
+                        cause = "5–60 min gap after a write including 1h tokens"
+                    else:
+                        cause = GAP_AFTER_5M
                 else:
-                    cause = "prefix changed (other)"
-                # Upper bound: counters can't show how much of the new write repeats the old
-                # prefix, only how much the previous call had in cache.
-                reusable = min(cw, prev.usage.cache_read + prev.usage.cache_write)
+                    cause = "other"
                 d = causes[cause]
                 d["count"] += 1
                 d["cache_write_tokens"] += cw
@@ -190,23 +220,20 @@ class Analyzer:
         all_cw = sum(c.usage.cache_write for c in self.ds.calls)
         return {
             "id": "cache_rebuilds",
-            "title": "Cache rebuilds",
+            "title": "Possible cache rebuilds",
             "finding": (f"{n} calls wrote >= {REBUILD_MIN_TOKENS:,} cache tokens while reading less than they wrote. "
                         f"Up to {reusable:,} of those written tokens ({_pct(reusable, all_cw)} of all cache-write "
                         f"tokens) may repeat a prefix the previous call already had cached."),
-            "recommendation": ("A write costs 1.25x (5m) or 2x (1h) input; a read costs a small fraction. Idle rebuilds: "
-                               "finish or /clear a session before a long break rather than resuming a large context. "
-                               "A model switch, or a top-level effort change, can invalidate the cached prefix; the "
-                               "transcript records the effort but not how it was changed, so 'effort change (coincident)' "
-                               "is an association, not a proven cause. 'prefix changed (other)' often means CLAUDE.md, "
-                               "MCP servers or the tool list changed mid-session."),
+            "recommendation": ("Review the largest writes alongside compactions, model or effort changes and gaps "
+                               "between responses. These observations cannot establish why a write occurred, "
+                               "whether a prefix expired or how much could be saved."),
             "metric_tokens": reusable,
             "evidence": {"by_cause": dict(sorted(causes.items(), key=lambda kv: -kv[1]["possibly_reusable_tokens"])),
                          "largest": examples[:15],
-                         "note": ("Causes are checked in order compaction, model, effort, idle; a call that matches "
-                                  "several gets the first. Gap is between response timestamps, so it includes generation "
-                                  "time. possibly_reusable_tokens = min(this write, previous call's cache read + write): "
-                                  "an upper bound, since token counters don't identify the reused prefix.")},
+                         "note": ("Each call gets the first matching observation in order of compaction, model, "
+                                  "effort and gap. Response gaps include generation time. The overlap upper bound "
+                                  "is the smaller of this write and the previous call's cache reads plus writes. "
+                                  "Token counts cannot identify the reused prefix.")},
         }
 
     def context_growth(self) -> dict:
@@ -243,34 +270,33 @@ class Analyzer:
     def startup_overhead(self) -> dict:
         """Prompt size on the first call of each main session (system prompt, tools, CLAUDE.md, MCP)."""
         by_project: dict[str, list[int]] = defaultdict(list)
-        reread = 0
+        baseline = 0
         for chain, cs in self.chains.items():
             if not cs or cs[0].is_subagent or chain in self.ds.prior:
                 continue  # subagent, or session started before a --since window
             base = cs[0].usage.context
             by_project[cs[0].project].append(base)
-            reread += sum(min(base, c.usage.context) for c in cs)
+            baseline += sum(min(base, c.usage.context) for c in cs)
         allv = [v for vs in by_project.values() for v in vs]
         rows = sorted(({"project": p, "sessions": len(v), "median_first_call_tokens": int(statistics.median(v))}
                        for p, v in by_project.items()), key=lambda r: -r["median_first_call_tokens"])
         med = int(statistics.median(allv)) if allv else 0
-        total_prompt = sum(c.usage.context for c in self.ds.calls if not c.is_subagent) or 1
+        total_prompt = sum(c.usage.context for c in self.ds.calls if not c.is_subagent)
+        finding = ("No main-thread session starts in this selection. Baseline unavailable." if not allv else
+                   f"Median first-call prompt is {med:,} tokens across {len(allv)} sessions. "
+                   f"Capping each prompt at its session’s first prompt size gives a baseline estimate of "
+                   f"{baseline:,} tokens ({_pct(baseline, total_prompt)} of main-thread prompt tokens). "
+                   "Counters cannot identify repeated content or its cache-read share.")
         return {
             "id": "startup_overhead",
             "title": "Per-session baseline context",
-            "finding": (f"Median first-call prompt is {med:,} tokens across {len(allv)} sessions. Re-sending that "
-                        f"baseline on every call adds up to {reread:,} tokens ({_pct(reread, total_prompt)} of "
-                        f"main-thread prompt tokens, almost all served as cache reads)."),
-            "recommendation": ("The baseline is system prompt + tool definitions + CLAUDE.md files + MCP server tools + "
-                               "skill listings. Disable MCP servers a project doesn't use (/mcp, or per-project "
-                               ".mcp.json), keep CLAUDE.md files short, and prefer deferred/searchable tools. "
-                               "Run /context in a fresh session to see the breakdown."),
-            "metric_tokens": reread,
+            "finding": finding,
+            "recommendation": ("Inspect /context in a fresh session to check the contribution of tools, instructions "
+                               "and other startup context before changing settings."),
+            "metric_tokens": baseline,
             "evidence": {"by_project": rows[:20],
-                         "note": ("First-call size includes the first user message, so it slightly overstates the fixed "
-                                  "baseline. These re-sent tokens overlap with context_growth and tool_results; the "
-                                  "three findings describe the same prompt tokens from different angles and must not "
-                                  "be added together.")},
+                         "note": ("First-call size includes the initial request. This proxy includes the first call "
+                                  "and overlaps context_growth and tool_results. Do not sum these estimates.")},
         }
 
     def tool_results(self) -> dict:
@@ -280,7 +306,7 @@ class Analyzer:
         big = []
         for r in self.ds.tool_results:
             toks = r.chars // CHARS_PER_TOKEN
-            ts = idx.get(r.chain, [])
+            ts = [] if r.is_sidechain and r.chain not in self.ds.agents else idx.get(r.chain, [])
             i = bisect.bisect_right(ts, r.ts)
             comp = self.compacts.get(r.chain, [])
             j = bisect.bisect_right(comp, r.ts)
@@ -309,8 +335,8 @@ class Analyzer:
         return {
             "id": "tool_results",
             "title": "Tool output carried in context",
-            "finding": (f"{len(big)} tool results were >= {BIG_RESULT_TOKENS:,} tokens (est.) and were re-sent "
-                        f"{big_carried:,} tokens' worth on later calls. Largest carrier overall: {top['tool']} "
+            "finding": (f"{len(big)} tool results were >= {BIG_RESULT_TOKENS:,} tokens (est.). "
+                        f"Estimated carry on later calls: {big_carried:,} tokens. Largest carrier overall: {top['tool']} "
                         f"({top['carried_tokens']:,} tokens)."),
             "recommendation": ("Read files with offset/limit or grep first instead of whole-file reads; pipe noisy "
                                "commands through head/tail/grep; ask subagents for summaries; avoid dumping logs, "
@@ -355,38 +381,39 @@ class Analyzer:
             "title": "Effort level",
             "finding": (f"xhigh/max effort produced {hi_out:,} output tokens ({_pct(hi_out, all_out)} of all output) "
                         f"over {sum(r['calls'] for r in hi):,} calls."),
-            "recommendation": ("Higher effort means more thinking and more tool calls per task. Compare "
-                               "avg_output_per_call across levels; see task_fit for which tasks used which level. "
-                               "Changing effort mid-session also rebuilds the cache (see cache_rebuilds)."),
+            "recommendation": ("Compare avg_output_per_call across similar tasks at each level. See task_fit "
+                               "for task types and cache_rebuilds for large writes near effort changes."),
             "metric_tokens": hi_out,
             "evidence": {"by_effort": rows},
         }
 
     def cache_ttl(self, rebuilds: dict) -> dict:
+        unknown = sum(c.unknown_write_tokens for c in self.ds.calls)
         tok1h = sum(c.usage.cache_write_1h for c in self.ds.calls)
-        tok5m = sum(c.usage.cache_write_5m for c in self.ds.calls)
-        idle5 = rebuilds["evidence"]["by_cause"].get("idle > 5m on 5m TTL (cache expired)", {})
-        # Reads that followed a 5-60 min gap after a 1h write: a 5m entry would have expired.
+        tok5m = sum(c.usage.cache_write_5m for c in self.ds.calls) - unknown
+        gap5 = rebuilds["evidence"]["by_cause"].get(GAP_AFTER_5M, {})
+        assumption = (" Cost estimates use the 5m rate for tokens without a reported duration." if unknown else "")
         held = held_tok = 0
-        for chain, cs in self.chains.items():
-            for prev, c in zip(cs, cs[1:]):
-                gap = c.ts - prev.ts
-                if TTL_5M < gap <= TTL_1H and prev.usage.cache_write_1h and c.usage.cache_read >= REBUILD_MIN_TOKENS:
-                    held += 1
-                    held_tok += c.usage.cache_read
+        for c in self.ds.calls:
+            prev = self.previous.get(c.key)
+            if (prev and prev.usage.cache_write_1h and TTL_5M < c.ts - prev.ts <= TTL_1H
+                    and c.usage.cache_read >= REBUILD_MIN_TOKENS):
+                held += 1
+                held_tok += c.usage.cache_read
         return {
             "id": "cache_ttl",
             "title": "Cache TTL mix",
-            "finding": (f"{tok1h:,} cache-write tokens used the 1h TTL and {tok5m:,} the 5m TTL. After 5-60 minute "
-                        f"gaps, {held:,} calls following a 1h write read >= {REBUILD_MIN_TOKENS:,} cached tokens "
-                        f"({held_tok:,} in total): candidates where the 1h TTL kept the cache alive. Rebuilds after "
-                        f"5-60 min idle on the 5m TTL wrote up to {idle5.get('possibly_reusable_tokens', 0):,} tokens."),
-            "recommendation": ("A 1h write costs 2x input vs 1.25x for 5m, so it pays off only through reads that a 5m "
-                               "entry would have missed. Weigh the 1h-write volume against the reads after 5-60 min "
-                               "gaps once dollar figures are added; token counts alone can't settle it, and the "
-                               "previous call's write TTL doesn't identify the TTL of every prefix the next call read."),
+            "finding": (f"Cache writes included {tok1h:,} tokens at 1h, {tok5m:,} at 5m and {unknown:,} with "
+                        f"unknown duration.{assumption} After 5–60 minute response gaps following a 1h write, "
+                        f"{held:,} calls read at least {REBUILD_MIN_TOKENS:,} cached tokens ({held_tok:,} total). "
+                        f"For large writes grouped under a similar gap after a 5m-only write, possible overlap "
+                        f"was at most {gap5.get('possibly_reusable_tokens', 0):,} tokens."),
+            "recommendation": ("Review large reads and writes across gaps before changing cache duration. "
+                               "The previous write cannot identify which prefix was read or whether a different "
+                               "duration would have changed the cost."),
             "metric_tokens": held_tok,
             "evidence": {"cache_write_1h_tokens": tok1h, "cache_write_5m_tokens": tok5m,
+                         "cache_write_unknown_tokens": unknown,
                          "reads_after_5_60min_gap_following_1h_write": {"calls": held, "cache_read_tokens": held_tok}},
         }
 
@@ -437,6 +464,8 @@ def filter_dataset(ds: Dataset, since: datetime | None, until: datetime | None,
         first.setdefault(c.chain, c.ts)
     prior = {}
     for c in ds.calls:  # sorted by time
+        if c.is_subagent and c.chain not in ds.agents:
+            continue
         if c.chain in first and c.key not in kept and c.ts < first[c.chain] and keep_proj(c.cwd):
             prior[c.chain] = c
     return Dataset(
