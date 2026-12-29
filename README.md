@@ -1,6 +1,6 @@
 # Claude Code Monitor
 
-[![Release v0.2.0](docs/images/release.svg)](https://github.com/lilabrooks/claude-code-monitor/releases/tag/v0.2.0)
+[![Release v0.2.1](docs/images/release.svg)](https://github.com/lilabrooks/claude-code-monitor/releases/tag/v0.2.1)
 [![CI](https://github.com/lilabrooks/claude-code-monitor/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lilabrooks/claude-code-monitor/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/lilabrooks/claude-code-monitor/actions/workflows/github-code-scanning/codeql/badge.svg?branch=main)](https://github.com/lilabrooks/claude-code-monitor/actions/workflows/github-code-scanning/codeql)
 [![Python 3.11 or newer](docs/images/python-version.svg)](pyproject.toml)
@@ -71,7 +71,7 @@ can return an empty view.
 ## Install the CLI
 
 To use `ccmonitor` without cloning the repository, download the
-[v0.2.0 wheel](https://github.com/lilabrooks/claude-code-monitor/releases/download/v0.2.0/claude_code_monitor-0.2.0-py3-none-any.whl)
+[v0.2.1 wheel](https://github.com/lilabrooks/claude-code-monitor/releases/download/v0.2.1/claude_code_monitor-0.2.1-py3-none-any.whl)
 and open a terminal in the folder containing it. Use Python 3.11 or newer.
 
 On macOS or Linux, create and activate a virtual environment.
@@ -85,13 +85,13 @@ On Windows, use `py -3 -m venv .venv` and `.\.venv\Scripts\Activate.ps1` in Powe
 Then install the downloaded wheel and check the version on any platform.
 
 ```sh
-python -m pip install --no-index ./claude_code_monitor-0.2.0-py3-none-any.whl
+python -m pip install --no-index ./claude_code_monitor-0.2.1-py3-none-any.whl
 ccmonitor --version
 ```
 
-You should see `ccmonitor 0.2.0`. With the environment active, you can replace
+You should see `ccmonitor 0.2.1`. With the environment active, you can replace
 `python3 -m ccmonitor` with `ccmonitor` in the examples below.
-[See what's new in v0.2.0](CHANGELOG.md) or [install from source](docs/configuration.md).
+[See what's new in v0.2.1](CHANGELOG.md) or [install from source](docs/configuration.md).
 
 ## Use your own sessions
 
@@ -106,12 +106,16 @@ python3 -m ccmonitor report \
   --out out/local --open
 ```
 
-- Omit `--open` to write the files without launching a browser. Reopen `out/local/dashboard.html`
-  at any time. Run `report` again to include new calls.
-- If no calls match, check the date range and transcript location. Use `--projects-dir` for
-  another location or [`--project`](docs/configuration.md#select-projects) for one directory and its descendants.
-- [Compare projects](#compare-projects-and-days) or switch [reporting modes](docs/configuration.md#reporting-modes-and-trends)
-  without rescanning. You can also view API cost, Bedrock cost or usage per task.
+- **No calls matched?** The CLI lists the active filters and leaves any previous dashboard
+  untouched. For older sessions, change `--since 30d` to `--since 90d` or remove it to scan
+  all dates. If you expected recent activity, check `~/.claude/projects` or use
+  `--projects-dir` to point to your transcripts.
+- **Browser didn't open?** After a successful scan, open the path printed by the CLI
+  (`out/local/dashboard.html` in this example). Omit `--open` to save the files without
+  launching a browser. Run `report` again to include new calls.
+- Use [`--project`](docs/configuration.md#select-projects) to scan one directory and its
+  descendants. Within a report, [compare projects](#compare-projects-and-days) or switch
+  [reporting modes](docs/configuration.md#reporting-modes-and-trends) without rescanning.
 
 **Keep the report directory private.** The HTML includes project names and flagged request excerpts,
 even when filters hide them. `--hide-project-names` replaces project labels with numbers, but

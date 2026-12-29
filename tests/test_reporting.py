@@ -2,6 +2,7 @@ import io
 import json
 import tempfile
 import unittest
+import webbrowser
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -51,8 +52,13 @@ class ReportingTests(unittest.TestCase):
             return True
 
         with patch("webbrowser.open", side_effect=open_report) as opener:
-            self.command("report", "--no-config", "--out", self.out, "--mode", "subscription", "--cost",
-                         "--open", "--include-requests", "--available-model", "my-model")
+            output, errors = self.command("report", "--no-config", "--out", self.out, "--mode", "subscription",
+                                          "--cost", "--open", "--include-requests", "--available-model", "my-model")
+            path = (self.out / "dashboard.html").resolve()
+            self.assertIn(f"Dashboard saved to {path}", output)
+            self.assertIn("If your browser", output)
+            self.assertNotIn(f"Open {path} in your browser.", output)
+            self.assertEqual(errors, "")
             self.assertEqual(opener.call_count, 1)
             self.assertEqual({p.name for p in self.out.iterdir()},
                              {"tasks.json", "usage.json", "calls.csv", "dashboard.html"})
@@ -62,6 +68,64 @@ class ReportingTests(unittest.TestCase):
                                       "--available-model", " ", "--open", status=1)
             self.assertIn("nonempty model ID", warning)
             self.assertEqual(opener.call_count, 1)
+
+    def test_manual_report_and_browser_failure_keep_a_usable_path(self):
+        path = (self.out / "dashboard.html").resolve()
+        with patch("webbrowser.open") as opener:
+            output, errors = self.command("report", "--no-config", "--out", self.out)
+            opener.assert_not_called()
+            self.assertIn(f"Open {path} in your browser.", output)
+            self.assertEqual(errors, "")
+        for failure in (False, OSError("unavailable"), webbrowser.Error("no browser")):
+            with self.subTest(failure=failure), patch("webbrowser.open", side_effect=[failure]) as opener:
+                output, errors = self.command("report", "--no-config", "--out", self.out, "--open")
+                opener.assert_called_once_with(path.as_uri())
+                self.assertTrue(path.is_file())
+                self.assertIn("Could not launch a browser", errors)
+                self.assertIn(str(path), errors)
+                self.assertNotIn("If your browser", output)
+
+    def test_empty_date_window_gives_a_working_retry_and_preserves_existing_report(self):
+        args = ["--no-config", "--out", self.out, "--mode", "subscription", "--cost"]
+        self.out.mkdir()
+        dashboard = self.out / "dashboard.html"
+        dashboard.write_text("previous report")
+        with patch("webbrowser.open") as opener, patch("ccmonitor.__main__.datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2026, 5, 1, tzinfo=timezone.utc)
+            output, error = self.command("report", *args, "--since", "30d", "--open", status=1)
+            self.assertEqual(output, "")
+            self.assertIn("No dashboard was written", error)
+            self.assertIn("remove --since 30d", error)
+            self.assertIn("--projects-dir", error)
+            self.assertEqual(dashboard.read_text(), "previous report")
+            self.assertEqual(list(self.out.iterdir()), [dashboard])
+            opener.assert_not_called()
+        self.command("report", *args)
+        self.assertIn('id="snapshot"', dashboard.read_text(encoding="utf-8"))
+
+    def test_no_transcripts_points_to_the_actual_directory_without_promising_older_data(self):
+        self.projects = self.root / "empty folder"
+        self.projects.mkdir()
+        with patch("webbrowser.open") as opener:
+            _, error = self.command("report", "--no-config", "--out", self.out, "--since=30d", "--open", status=1)
+            opener.assert_not_called()
+        self.assertIn(str(self.projects), error)
+        self.assertIn("--projects-dir", error)
+        self.assertIn("--since 30d", error)
+        self.assertNotIn("older sessions", error.lower())
+        self.assertNotIn("remove --since", error)
+        self.assertFalse(self.out.exists())
+
+    def test_empty_report_names_only_active_filters(self):
+        for options in (["--until", "2025-12-01"], ["--project", "absent"], ["--entrypoint", "absent"],
+                        ["--since", "2026-01-01", "--until", "2026-02-01", "--entrypoint", "absent"]):
+            with self.subTest(options=options):
+                _, error = self.command("report", "--no-config", "--out", self.out, *options, status=1)
+                for flag in ("--since", "--until", "--project ", "--entrypoint"):
+                    self.assertEqual(flag in error, flag.strip() in options)
+                for value in options[1::2]:
+                    self.assertIn(value, error)
+                self.assertFalse(self.out.exists())
 
     def test_aggregate_only_exports_counts_without_pricing_or_provider(self):
         with self.assertRaises(SystemExit):

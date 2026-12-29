@@ -446,15 +446,20 @@ def build_dashboard(args, report_dir, destination, prices, report):
     except (OSError, ValueError, KeyError, RuntimeError) as error:
         print(f"Dashboard: {error}", file=sys.stderr)
         return 1
-    print(f"Open {destination.resolve()} in your browser.")
+    path = destination.resolve()
     if getattr(args, "open", False):
         import webbrowser
         try:
-            opened = webbrowser.open(destination.resolve().as_uri())
+            opened = webbrowser.open(path.as_uri())
         except (OSError, webbrowser.Error):
             opened = False
-        if not opened:
-            print("Could not launch a browser. The report is ready at the path above.", file=sys.stderr)
+        if opened:
+            print(f"Dashboard saved to {path}")
+            print("If your browser didn't open the dashboard, open the file above.")
+        else:
+            print(f"Could not launch a browser. Open {path} manually.", file=sys.stderr)
+    else:
+        print(f"Open {path} in your browser.")
     return 0
 
 
