@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "claude-code-monitor"
 dynamic = ["version"]
-description = "Local token usage, cache accounting and model-fit reports for Claude Code sessions"
+description = "Local CLI and dashboard for Claude Code token usage, cache efficiency and potential savings by project, task, model and effort"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -14,6 +14,7 @@ requires-python = ">=3.11"
 [project.urls]
 Repository = "https://github.com/lilabrooks/claude-code-monitor"
 Demo = "https://lilabrooks.github.io/claude-code-monitor/"
+Changelog = "https://github.com/lilabrooks/claude-code-monitor/blob/main/CHANGELOG.md"
 
 [project.scripts]
 ccmonitor = "ccmonitor.__main__:main"

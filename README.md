@@ -1,15 +1,25 @@
 # Claude Code Monitor
 
+[![Release v0.2.0](docs/images/release.svg)](https://github.com/lilabrooks/claude-code-monitor/releases/tag/v0.2.0)
 [![CI](https://github.com/lilabrooks/claude-code-monitor/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lilabrooks/claude-code-monitor/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/lilabrooks/claude-code-monitor/actions/workflows/github-code-scanning/codeql/badge.svg?branch=main)](https://github.com/lilabrooks/claude-code-monitor/actions/workflows/github-code-scanning/codeql)
 [![Python 3.11 or newer](docs/images/python-version.svg)](pyproject.toml)
 [![MIT License](docs/images/license-mit.svg)](LICENSE)
 
-Claude Code Monitor turns local Claude Code transcripts into a searchable HTML dashboard.
-See which projects use the most tokens, trace a costly task back to individual calls, and
-estimate savings from changing models or lowering effort. The default scan and dashboard work offline.
+**Understand where your Claude Code tokens go and where you could save.**
 
-[Open the interactive demo](https://lilabrooks.github.io/claude-code-monitor/) · [Run locally](#run-locally) · [Use your own sessions](#use-your-own-sessions)
+Claude Code Monitor turns your local session history into a searchable, GNOME-inspired
+dashboard. Compare projects, trace a costly task to individual calls and estimate savings
+from switching models or lowering reasoning effort. The default scan and dashboard work
+offline without an account or API key.
+
+[Open the interactive demo](https://lilabrooks.github.io/claude-code-monitor/) · [Install the CLI](#install-the-cli) · [Use your own sessions](#use-your-own-sessions)
+
+## What can I learn?
+
+- [Which projects use the most tokens?](#compare-projects-and-days)
+- [Which tasks could cost less with a different model or effort level?](#investigate-a-task)
+- [Did a change save money while keeping the result acceptable?](docs/configuration.md#model-comparisons-and-personal-reviews)
 
 **On a Claude subscription?** Choose **Reporting mode → Subscription** to see total tokens
 and **Potential API savings** side by side. The estimate combines model price differences
@@ -19,7 +29,8 @@ when there is enough comparable history. It cannot predict your subscription bil
 ## Try the demo
 
 The online demo uses [synthetic transcripts](examples/demo/projects/orchard/) from an orchard project.
-Start with **All dates** and **API cost**. You can explore the report without signing in.
+Start with **All dates** and **API cost**. Choose **Review 6 tasks** and open the frost-alarm
+request to see how switching models could save **$155.66** at the same usage.
 
 ![Orchard overview showing estimated cost, potential savings and six tasks to review](docs/images/demo-dashboard.png)
 
@@ -28,8 +39,9 @@ estimate includes cache reads and writes. The **$385.05** in potential savings a
 suggested models use the same tokens and cache as the originals. Actual usage and result
 quality can change. [Inspect the largest saving](#investigate-a-task) to see how the comparison works.
 
-Use the top-left button to show or hide the sidebar. The half-filled circle at the top right
-opens **Appearance**. Choose **System**, **Light** or **Dark** in any section.
+Use the top-left button to show or hide the sidebar. Open **Appearance** with the half-filled
+circle at the top right. **System** follows your device theme. Choose **Light** or **Dark**
+to override it across all seven sections.
 
 Hover over a **?**, focus it with Tab or tap it for a short explanation. Escape closes the help.
 Open **Cost breakdown** to see where the tokens went.
@@ -56,9 +68,34 @@ python3 -m ccmonitor report --no-config \
 Open `out/demo/dashboard.html` in a browser. The demo has fixed dates, so recent date filters
 can return an empty view.
 
+## Install the CLI
+
+To use `ccmonitor` without cloning the repository, download the
+[v0.2.0 wheel](https://github.com/lilabrooks/claude-code-monitor/releases/download/v0.2.0/claude_code_monitor-0.2.0-py3-none-any.whl)
+and open a terminal in the folder containing it. Use Python 3.11 or newer.
+
+On macOS or Linux, create and activate a virtual environment.
+
+```sh
+python3 -m venv .venv
+source .venv/bin/activate
+```
+
+On Windows, use `py -3 -m venv .venv` and `.\.venv\Scripts\Activate.ps1` in PowerShell.
+Then install the downloaded wheel and check the version on any platform.
+
+```sh
+python -m pip install --no-index ./claude_code_monitor-0.2.0-py3-none-any.whl
+ccmonitor --version
+```
+
+You should see `ccmonitor 0.2.0`. With the environment active, you can replace
+`python3 -m ccmonitor` with `ccmonitor` in the examples below.
+[See what's new in v0.2.0](CHANGELOG.md) or [install from source](docs/configuration.md).
+
 ## Use your own sessions
 
-From the [repository root](#run-locally), scan the last 30 days of transcripts in
+With the CLI installed or from the [repository root](#run-locally), scan the last 30 days of transcripts in
 `~/.claude/projects`. This command classifies tasks locally and opens the report in
 **Subscription** mode. The `--cost` flag saves the rates used for optional price comparisons.
 
@@ -83,7 +120,6 @@ excerpts can still contain names. [Share counts only](#report-files-and-privacy)
 ### Quick terminal checks
 
 These commands read local transcripts without classifying tasks or writing reports.
-If you [install the CLI](docs/configuration.md), you can use `ccmonitor` in place of `python3 -m ccmonitor`.
 
 ```sh
 python3 -m ccmonitor today

@@ -74,6 +74,8 @@ jobs:
         run: |
           python -m venv venv
           venv/bin/python -m pip install --no-index --no-deps "$GITHUB_WORKSPACE"/dist/*.whl
+          version=$(venv/bin/python -c 'import importlib.metadata as m; print(m.version("claude-code-monitor"))')
+          test "$(venv/bin/ccmonitor --version)" = "ccmonitor $version"
           git -C "$GITHUB_WORKSPACE" archive HEAD examples/demo/projects/orchard | tar -x
           venv/bin/ccmonitor --no-config --classifier heuristic --projects-dir examples/demo/projects --cost --out report
           venv/bin/ccmonitor dashboard --no-config --from report

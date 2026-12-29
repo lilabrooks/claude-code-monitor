@@ -63,7 +63,7 @@ def check_archives(dist, files):
         # The source archive ships the offline test suite. A helper absent from
         # MANIFEST.in can break that suite while the wheel still works.
         required = (set(PUBLIC_DATA) - {"pricing.json"}) | {
-            "LICENSE", "README.md", "pyproject.toml", "ci/package.json", "ci/package-lock.json",
+            "LICENSE", "README.md", "CHANGELOG.md", "pyproject.toml", "ci/package.json", "ci/package-lock.json",
         }
         required.update(name for name in files if name.startswith((
             "ccmonitor/", "docs/images/", "scripts/", "tests/", "experiments/classifier-comparison/",
