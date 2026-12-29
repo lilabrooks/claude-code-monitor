@@ -1,16 +1,19 @@
 import csv
 import json
+import os
+import time
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from ccmonitor import llm_classify
 from ccmonitor.analyze import Analyzer, filter_dataset
 from ccmonitor.classify import CATEGORIES, attribute, categories, fit_report, policy_for, task_id, verdict
 from ccmonitor.parse import load
-from ccmonitor.pricing import PriceBook, Usage, normalize_model
+from ccmonitor.pricing import ModelId, PriceBook, Usage, normalize_model
 
 PRICES = PriceBook()
 
@@ -78,6 +81,42 @@ class Fixture:
 
 
 class PricingTests(unittest.TestCase):
+    def test_sonnet_56_ids_and_all_standard_rates(self):
+        model = "claude-sonnet-5-6"
+        costs = {"input": 2, "output": 10, "cache_write_5m": 2.5, "cache_write_1h": 4, "cache_read": .1}
+        usage = Usage(**{k: 1_000_000 for k in costs})
+        for raw, endpoint in [
+                (model, "none"), (model + "-20261215", "none"), (model + "[1m]", "none"),
+                (model + "@20261215", "none"), ("global.anthropic." + model, "global"),
+                ("us.anthropic." + model + "-20261215-v1:0", "regional"),
+                ("arn:aws:bedrock:us-east-1:123:inference-profile/eu.anthropic." + model, "regional")]:
+            with self.subTest(raw=raw):
+                mid = normalize_model(raw)
+                self.assertEqual((mid.canonical, mid.endpoint), (model, endpoint))
+                parts = PRICES.cost(mid, usage)
+                for category, expected in costs.items():
+                    self.assertAlmostEqual(parts[category], expected * (1.1 if endpoint == "regional" else 1))
+        self.assertAlmostEqual(PRICES.cost(normalize_model(model), Usage(input=125_000))["total"], .25)
+
+    def test_bedrock_premium_is_conditional_and_saved_or_negotiated_rates_win(self):
+        usage = Usage(input=1_000_000)
+        bundled = PriceBook(PRICES.table())
+        self.assertAlmostEqual(bundled.cost(ModelId("", "claude-opus-4-5", "regional"), usage)["total"], 5.5)
+        self.assertAlmostEqual(bundled.cost(normalize_model("global.anthropic.claude-opus-4-1"), usage)["total"], 15)
+        for raw, reason in [
+                ("us.anthropic.claude-opus-4-1", "regional"),
+                ("us-gov.anthropic.claude-opus-5-6", "GovCloud"),
+                ("arn:aws-us-gov:bedrock:us-gov-west-1::foundation-model/anthropic.claude-opus-5-6", "GovCloud"),
+                ("arn:aws-us-gov:bedrock:us-gov-west-1:123:inference-profile/us.anthropic.claude-opus-5-6", "GovCloud")]:
+            with self.subTest(raw=raw):
+                mid = normalize_model(raw)
+                self.assertIsNone(bundled.cost(mid, usage))
+                self.assertIn(reason, bundled.unpriced_label(mid))
+                for endpoint_rates in ({"regional": 1.1}, {**bundled.endpoint_mult, "regional": .75}):
+                    rates = PriceBook({**bundled.table(), "endpoint_multiplier": endpoint_rates})
+                    self.assertAlmostEqual(rates.cost(mid, usage)["total"],
+                                           rates.models[mid.canonical]["input"] * endpoint_rates["regional"])
+
     def test_bedrock_ids_normalise(self):
         cases = {
             "us.anthropic.claude-sonnet-4-5-20250929-v1:0": ("claude-sonnet-4-5", "regional"),
@@ -93,14 +132,18 @@ class PricingTests(unittest.TestCase):
             self.assertEqual((m.canonical, m.endpoint), (canon, ep), raw)
 
     def test_cost_uses_per_model_cache_read_and_ttl_multipliers(self):
-        c = PRICES.cost(normalize_model("claude-opus-5-5"),
-                        Usage(input=1_000_000, cache_write_5m=1_000_000, cache_write_1h=1_000_000,
-                              cache_read=1_000_000, output=1_000_000))
-        self.assertAlmostEqual(c["input"], 4.0)
-        self.assertAlmostEqual(c["cache_write_5m"], 5.0)   # 1.25x
-        self.assertAlmostEqual(c["cache_write_1h"], 8.0)   # 2x
-        self.assertAlmostEqual(c["cache_read"], 0.20)      # model-specific, not 0.1x
-        self.assertAlmostEqual(c["output"], 20.0)
+        usage = Usage(input=1_000_000, cache_write_5m=1_000_000, cache_write_1h=1_000_000,
+                      cache_read=1_000_000, output=1_000_000)
+        for model in ("claude-opus-5-5", "claude-opus-5-6"):
+            with self.subTest(model=model):
+                c = PRICES.cost(normalize_model(model), usage)
+                self.assertIsNotNone(c)
+                self.assertAlmostEqual(c["input"], 4.0)
+                self.assertAlmostEqual(c["cache_write_5m"], 5.0)   # 1.25x
+                self.assertAlmostEqual(c["cache_write_1h"], 8.0)   # 2x
+                self.assertAlmostEqual(c["cache_read"], 0.20)      # model-specific, not 0.1x
+                self.assertAlmostEqual(c["output"], 20.0)
+                self.assertAlmostEqual(c["total"], 37.20)
 
     def test_haiku_long_context_tier(self):
         small = PRICES.cost(normalize_model("claude-haiku-5-5"), Usage(input=50_000))
@@ -113,6 +156,21 @@ class PricingTests(unittest.TestCase):
 
 
 class ParseTests(unittest.TestCase):
+    def test_explicit_fast_speed_survives_split_responses_and_is_unpriced(self):
+        model = "claude-opus-5-6"
+        lines = [_asst("2026-12-01T10:00:01Z", "a", model, out=1),
+                 _asst("2026-12-01T10:00:01Z", "a", model, out=20),
+                 _asst("2026-12-01T10:00:02Z", "b", model, inp=125_000, out=0),
+                 _asst("2026-12-01T10:00:03Z", "c", model, inp=125_000, out=0)]
+        lines[0]["message"]["usage"]["speed"] = "fast"
+        lines[2]["message"]["usage"]["speed"] = "standard"
+        ds = load(Fixture(lines).root)
+        self.assertEqual([c.speed for c in ds.calls], ["fast", "standard", ""])
+        report = Analyzer(ds, PRICES).aggregates()
+        self.assertEqual(report["totals"]["usd"]["total"], 1)
+        self.assertEqual(report["totals"]["tokens"]["output"], 20)
+        self.assertEqual(report["unpriced_models"], {"claude-opus-5-6 (fast rate unavailable)": 1})
+
     def test_split_response_counted_once_and_tools_merged(self):
         lines = [
             _user("2026-12-01T10:00:00Z", "implement the parser"),
@@ -141,6 +199,29 @@ class ParseTests(unittest.TestCase):
 
 
 class AnalyzeTests(unittest.TestCase):
+    @unittest.skipUnless(hasattr(time, "tzset"), "host timezone cannot be set")
+    def test_utc_day_series_preserves_local_day_boundary(self):
+        ds = load(Fixture([_asst("2026-01-31T23:59:59Z", "a", "claude-opus-5-5"),
+                           _asst("2026-02-01T00:00:00Z", "b", "claude-opus-5-5")]).root)
+        self.addCleanup(time.tzset)
+        for zone, local_counts in (("UTC0", [1, 1]), ("PST8", [2])):
+            with patch.dict(os.environ, TZ=zone):
+                time.tzset()
+                report = Analyzer(ds, PRICES).aggregates()
+                self.assertEqual([r["calls"] for r in report["by_day"]], local_counts)
+                self.assertEqual([(r["key"], r["calls"]) for r in report["by_day_utc"]],
+                                 [("2026-01-31", 1), ("2026-02-01", 1)])
+
+    def test_baseline_is_a_proxy_even_with_no_cache_reads(self):
+        fixture = Fixture([_user("2026-01-01T00:00:00Z", "start"),
+                           _asst("2026-01-01T00:00:10Z", "one", "claude-opus-5-5", inp=500),
+                           _asst("2026-01-01T00:00:20Z", "two", "claude-opus-5-5", inp=600)])
+        self.addCleanup(fixture.tmp.cleanup)
+        baseline = Analyzer(load(fixture.root)).startup_overhead()
+        self.assertEqual(baseline["metric_tokens"], 1000)
+        self.assertIn("cannot identify repeated content", baseline["finding"])
+        self.assertNotIn("served as cache reads", baseline["finding"])
+
     def test_rebuild_causes(self):
         lines = [
             _user("2026-12-01T10:00:00Z", "start"),
@@ -156,13 +237,62 @@ class AnalyzeTests(unittest.TestCase):
         ]
         an = Analyzer(load(Fixture(lines).root))
         by = an.cache_rebuilds()["evidence"]["by_cause"]
-        self.assertEqual(by["idle > 5m on 5m TTL (cache expired)"]["count"], 1)
+        self.assertEqual(by["5–60 min gap after a 5m-only write"]["count"], 1)
         self.assertEqual(by["model switch"]["count"], 1)
         self.assertEqual(by["effort change (coincident)"]["count"], 1)
         self.assertEqual(sum(v["count"] for v in by.values()), 3)
         # bound = min(this write, what the previous call had in cache: read + write)
-        self.assertEqual(by["idle > 5m on 5m TTL (cache expired)"]["possibly_reusable_tokens"], 60_000)
-        self.assertEqual(by["idle > 5m on 5m TTL (cache expired)"]["cache_write_tokens"], 61_000)
+        self.assertEqual(by["5–60 min gap after a 5m-only write"]["possibly_reusable_tokens"], 60_000)
+        self.assertEqual(by["5–60 min gap after a 5m-only write"]["cache_write_tokens"], 61_000)
+
+    def test_unknown_cache_duration_is_a_price_assumption_only(self):
+        model = "claude-opus-5-5"
+        lines = [_asst("2026-12-01T10:00:00Z", "a", model, cw5=30_000),
+                 _asst("2026-12-01T10:10:00Z", "b", model, cw5=40_000),
+                 _asst("2026-12-01T10:20:00Z", "c", model, cr=25_000),
+                 _asst("2026-12-01T10:30:00Z", "d", model, cw1=35_000),
+                 _asst("2026-12-01T10:40:00Z", "e", model, cw1=25_000, cw5=5_000),
+                 _asst("2026-12-01T10:50:00Z", "f", model, cr=30_000)]
+        del lines[0]["message"]["usage"]["cache_creation"]
+        lines[1]["message"]["usage"]["cache_creation"] = {}
+        an = Analyzer(load(Fixture(lines).root), PRICES)
+        totals = an.aggregates()["totals"]
+        self.assertEqual(totals["tokens"]["cache_write"], 135_000)
+        self.assertEqual(totals["usd"]["cache_write_5m"], .375)
+        rb = an.cache_rebuilds()
+        self.assertNotIn("cache expired", json.dumps(rb))
+        self.assertEqual([row["cause"] for row in rb["evidence"]["largest"]],
+                         ["5–60 min gap after a write of unknown duration",
+                          "5–60 min gap after a write including 1h tokens",
+                          "5–60 min gap after no write"])
+        ttl = an.cache_ttl(rb)
+        self.assertIn("5m rate", ttl["finding"])
+        self.assertEqual(ttl["evidence"], {
+            "cache_write_5m_tokens": 5_000, "cache_write_1h_tokens": 60_000, "cache_write_unknown_tokens": 70_000,
+            "reads_after_5_60min_gap_following_1h_write": {"calls": 1, "cache_read_tokens": 30_000}})
+
+    def test_partial_cache_duration_split_preserves_only_known_durations(self):
+        model = "claude-opus-5-5"
+        lines = [_asst("2026-12-01T10:00:00Z", "a", model, cw5=35_000, out=1),
+                 _asst("2026-12-01T10:00:00Z", "a", model, cw5=5_000, cw1=20_000),
+                 _asst("2026-12-01T10:10:00Z", "b", model, cw5=30_000)]
+        lines[1]["message"]["usage"]["cache_creation_input_tokens"] = 35_000
+        ds = load(Fixture(lines).root)
+        before = ds.calls[0]
+        self.assertFalse(before.ttl_known)
+        self.assertEqual((before.usage.cache_write_5m, before.usage.cache_write_1h, before.unknown_write_tokens),
+                         (15_000, 20_000, 10_000))
+        an = Analyzer(ds, PRICES)
+        totals = an.aggregates()["totals"]
+        self.assertEqual(totals["tokens"]["cache_write"], 65_000)
+        self.assertEqual((totals["usd"]["cache_write_5m"], totals["usd"]["cache_write_1h"]), (.225, .16))
+        rb = an.cache_rebuilds()
+        example, = rb["evidence"]["largest"]
+        self.assertEqual(example["cause"], "5–60 min gap after a write with partly known durations")
+        self.assertEqual(example["possibly_reusable_tokens"], 30_000)
+        e = an.cache_ttl(rb)["evidence"]
+        self.assertEqual((e["cache_write_5m_tokens"], e["cache_write_1h_tokens"], e["cache_write_unknown_tokens"]),
+                         (35_000, 20_000, 10_000))
 
     def test_no_usd_unless_priced(self):
         lines = [_user("2026-12-01T10:00:00Z", "hi"), _asst("2026-12-01T10:00:01Z", "a", "claude-opus-5-5", cw5=100)]
@@ -884,7 +1014,7 @@ class ReviewRegressionTests(unittest.TestCase):
                  _asst("2026-12-01T10:00:01Z", "a", "claude-opus-5-5", inp=50_000),
                  _asst("2026-12-01T10:00:30Z", "b", "claude-opus-5-5", cw5=50_000)]
         by = Analyzer(load(Fixture(lines).root)).cache_rebuilds()["evidence"]["by_cause"]
-        self.assertEqual(by["prefix changed (other)"]["possibly_reusable_tokens"], 0)
+        self.assertEqual(by["other"]["possibly_reusable_tokens"], 0)
 
     def test_unknown_effort_is_not_plain_right_sized(self):  # finding 9
         self.assertEqual(verdict("architecture", "claude-opus-5-5", None)[0], "right-sized (effort unknown)")

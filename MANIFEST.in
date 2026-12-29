@@ -2,7 +2,7 @@ include .gitignore
 include SECURITY.md CONTRIBUTING.md docs/configuration.md
 include ci/package.json ci/package-lock.json
 include docs/classifier.md docs/network.md docs/images/demo-dashboard.png
-include docs/images/demo-review-queue-detail.png
+include docs/images/demo-review-queue-detail.png docs/images/demo-projects.png
 include docs/images/python-version.svg docs/images/license-mit.svg
 include examples/demo/projects/orchard/archive-season.jsonl
 include examples/demo/projects/orchard/demo.jsonl
@@ -11,6 +11,7 @@ include examples/demo/projects/orchard/demo/subagents/agent-weather.meta.json
 include scripts/reconcile.py
 include scripts/check_release.py
 include tests/__init__.py tests/dashboard-browsers.cjs
+include tests/dashboard-repositories.cjs tests/dashboard-projects.cjs tests/dashboard-reviews.cjs tests/dashboard-scope.cjs
 include experiments/classifier-comparison/README.md
 include experiments/classifier-comparison/candidate.txt
 include experiments/classifier-comparison/prepare.py

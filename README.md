@@ -5,80 +5,166 @@
 [![Python 3.11 or newer](docs/images/python-version.svg)](pyproject.toml)
 [![MIT License](docs/images/license-mit.svg)](LICENSE)
 
-A local CLI that reads Claude Code sessions and builds an HTML dashboard of token usage, cache reads and writes, and estimated cost by task over time. The default classifier, review queue, and dashboard run offline without a model account.
+Claude Code Monitor turns local Claude Code transcripts into a searchable HTML dashboard.
+See which projects use the most tokens, trace a costly task back to individual calls, and
+compare model prices at the same usage. The default scan and dashboard work offline.
 
-## Why I built this
+[Open the interactive demo](https://lilabrooks.github.io/claude-code-monitor/) · [Run locally](#run-locally) · [Use your own sessions](#use-your-own-sessions)
 
-If a routine lookup accounts for a big share of my Claude Code spend, I want to see what I asked for, how much context Claude reread from cache, and whether a cheaper model is worth trying next time.
-
-## What the dashboard shows
-
-- **Spend and cache.** Track tokens and estimated cost by month and task type, with separate counts for cache reads and writes. [PR 5](https://github.com/lilabrooks/claude-code-monitor/pull/5) adds attribution for queued prompts you send while Claude is still working.
-- **[Context history](#context-history).** Follow input size from call to call in a main or subagent thread. See where the task changed and when Claude compacted the conversation.
-- **[Review queue](#read-the-review-queue).** Read each flagged request, compare the model and effort used with the suggested alternative, and sort by estimated savings at the same token usage.
-- **[Monthly review](#monthly-review).** Compare spending with the previous month and see which task types drove the change.
+**On a Claude subscription?** Choose **Reporting mode → Subscription** for tokens, calls and
+usage per task. Dollar figures estimate API costs at the selected rates. The monitor has no
+access to your subscription payments, credit purchases or remaining quota.
 
 ## Try the demo
 
-[Open the interactive orchard demo](https://lilabrooks.github.io/claude-code-monitor/) to explore synthetic usage data in your browser.
+The online demo uses [synthetic transcripts](examples/demo/projects/orchard/) from an orchard project.
+Start with **All dates** and **API cost**. You can explore the report without signing in.
 
-From a clone or an extracted source archive, run these commands in the directory containing `pyproject.toml`. The [synthetic orchard demo](examples/demo/projects/orchard/) runs offline with Python 3.11+ and its standard library. You can try it without installing Claude Code or setting up an account.
+![Orchard overview with 17 active tasks, 316 calls and cache writes as the largest estimated cost](docs/images/demo-dashboard.png)
+
+The demo covers **44,232,069 tokens** across January and February 2026. The **$495.14**
+estimate includes cache reads and writes. The **$385.05** in potential savings assumes the
+suggested models use the same tokens and cache as the originals. Actual usage and result
+quality can change. [Inspect the largest task](#investigate-a-task) to see how the comparison works.
+
+### Run locally
+
+You need **Python 3.11+** and a copy of this repository. The demo uses only the Python
+standard library and runs without Claude Code or an account. If you have Git, clone the repository.
 
 ```sh
-python3 -m ccmonitor --no-config --projects-dir examples/demo/projects --cost --out out/demo
-python3 -m ccmonitor dashboard --no-config --from out/demo
+git clone https://github.com/lilabrooks/claude-code-monitor.git
+cd claude-code-monitor
 ```
 
-Open `out/demo/dashboard.html` in a browser. The 17 tasks used **44,232,069 tokens** across 316 model calls. The dashboard shows **$495.14 estimated cost** and **$385.05 potential savings**. The savings estimate prices the same tokens and cache usage at the suggested models’ rates. You’d need to try those models to see how well they do the work.
+Run the examples from the folder containing `pyproject.toml`. In Windows PowerShell, use
+`py -3` in place of `python3` and join continued lines by removing the trailing `\`.
 
-![Demo dashboard showing estimated cost, potential savings and token usage over two months](docs/images/demo-dashboard.png)
+```sh
+python3 -m ccmonitor report --no-config \
+  --projects-dir examples/demo/projects \
+  --cost --out out/demo
+```
 
-The dashboard opens in **Summary**. Select the January **Exploration** opportunity to open its filtered review queue in **Details**. **Back to summary** restores your report period and place on the page. The flagged task was a frost-alarm lookup. It used 10.27 million tokens across 72 model calls. Switching the main calls to the suggested Sonnet model would price that usage at **$23.57**, down from **$179.23**.
+Open `out/demo/dashboard.html` in a browser. The demo has fixed dates, so recent date filters
+can return an empty view.
 
 ## Use your own sessions
 
-This scans the last 30 days under `~/.claude/projects`. The explicit `heuristic` setting keeps classification local and honors your configured price table.
+From the [repository root](#run-locally), scan the last 30 days of transcripts in
+`~/.claude/projects`. This command classifies tasks locally and opens the report in
+**Subscription** mode. The `--cost` flag saves the rates used for optional price comparisons.
 
 ```sh
-python3 -m ccmonitor --classifier heuristic --since 30d --cost --out out/local
-python3 -m ccmonitor dashboard --from out/local
+python3 -m ccmonitor report \
+  --classifier heuristic --since 30d \
+  --cost --mode subscription \
+  --out out/local --open
 ```
 
-Open `out/local/dashboard.html`. Use `--projects-dir` for another transcript directory or `--project /absolute/path/to/repo` to select one project. Keep work and personal reports in separate output directories. The HTML embeds request text, including flagged tasks hidden by the current filters.
+- Omit `--open` to write the files without launching a browser. Reopen `out/local/dashboard.html`
+  at any time. Run `report` again to include new calls.
+- If no calls match, check the date range and transcript location. Use `--projects-dir` for
+  another location or [`--project`](docs/configuration.md#select-projects) for one directory and its descendants.
+- [Compare projects](#compare-projects-and-days) or switch [reporting modes](docs/configuration.md#reporting-modes-and-trends)
+  without rescanning. You can also view API cost, Bedrock cost or usage per task.
 
-For optional model labels, choose how to reach Claude. Use `--classifier claude-cli` with your configured Claude Code CLI (including an eligible personal subscription), or `--classifier bedrock` for direct AWS access. Preview either with `--dry-run` before sending any excerpts. [Configuration and installation](docs/configuration.md) · [Network traffic and data handling](docs/network.md)
+**Keep the report directory private.** The HTML includes project names and flagged request excerpts,
+even when filters hide them. `--hide-project-names` replaces project labels with numbers, but
+excerpts can still contain names. [Share counts only](#report-files-and-privacy) if someone needs totals.
 
-## Monthly review
+### Quick terminal checks
 
-In **Details**, open **Monthly review** to see which task types drove spend, how estimated cost per active task changed, and which policy trials have the largest potential savings. The current month compares matching calendar days in UTC. For a full baseline, scan from at least the start of the previous month. Select an opportunity to see its flagged tasks.
+These commands read local transcripts without classifying tasks or writing reports.
+If you [install the CLI](docs/configuration.md), you can use `ccmonitor` in place of `python3 -m ccmonitor`.
 
-From **Summary**, select **Monthly summary and recommendations** to open the local review. Generating optional model commentary currently uses the Bedrock integration. Once saved, you can read it offline. [Preview the aggregates and generate a narrative](docs/configuration.md#monthly-review)
+```sh
+python3 -m ccmonitor today
+python3 -m ccmonitor top --since 7d \
+  --by tokens --limit 5
+python3 -m ccmonitor compare --days 7
+```
 
-## Context history
+- `today` summarizes usage since midnight UTC.
+- `top` lists the five busiest sessions by token count in this example. Use `--by cost` for estimated dollars.
+- `compare` shows changes between the last seven UTC days, including today, and the preceding seven.
+  To try it on the demo, append `--date 2026-02-20 --no-config --projects-dir examples/demo/projects`.
 
-In **Details**, open **Context history** and choose a session’s main thread or a worker. Each call shows its prompt size in tokens, including uncached input, cache reads, and cache writes. Task transitions mark the first observed call with a different owner. Recorded compactions show their trigger and any before/after counts in the transcript. In the demo, a manual compaction on February 1 takes the recorded context from 62,000 to 24,000 tokens.
+## Compare projects and days
 
-The timeline is built locally. For an older export, rerun the scan and rebuild the dashboard to include thread and compaction records.
+1. Choose a **Report period**, then open **Projects**. **Repository** groups directories and linked
+   Git worktrees. Expand a repository or change **Group by** to **Worktree** or **Directory**.
+2. Search by name or use **Show** to find verified, unverified, historical or mapped directories.
+   To see active directories, choose **Last 30 days** as the period and check **Calls in last 30 days**.
+3. Check individual rows or choose **Add matches**. Checking a filtered repository selects only
+   matching directories. **Done** closes the picker.
+4. Open **Trends → Projects & days** to compare projects side by side.
+   Select a day or session to see the tasks behind it.
 
-## Read the review queue
+The orchard demo has one project. This separate synthetic example combines the `dev` directory
+from `atlas` with the `plugin` repository.
 
-Select a flagged request to see why it was flagged, which model and effort it used, and what the policy suggests trying. Date filters select calls by UTC date. A suggested model change keeps subagents at their recorded rates. An effort-only change leaves estimated cost unchanged.
+![Project picker showing two selected directories across two Git repositories with calls in February](docs/images/demo-projects.png)
 
-![Frost-alarm lookup flagged for using Opus 4.1. At the same usage, the Sonnet 5.5 trial costs an estimated $23.57 versus $179.23, a potential saving of $155.66.](docs/images/demo-review-queue-detail.png)
+Search and status filters narrow the list. Checked directories determine report totals.
+**Reset filters** keeps your selection. **Show all projects** restores all projects for the same dates.
+Use **Saved groups** to reuse a selection in the same browser. A task that spans two selected
+projects counts once in the combined total.
 
-**How much confidence should I place in a flag?** The confidence score applies to the task type. It has not been calibrated as a probability of correctness. In a blind comparison on 48 tasks from previously unreviewed sessions, the earlier Haiku v4 classifier agreed with one reviewer’s model-fit verdict on 37 tasks. Against the same reviewer’s labels on that random pilot, the default local heuristic’s review queue caught 9 of the 14 tasks the reviewer would flag and raised 2 wrong flags. On a separate set of follow-up prompts it caught 5 of 19 and raised 4 wrong flags.
+**Historical** means the directory was unavailable at scan time. It can still have recent calls.
+**Unverified** means the scan couldn't confirm which Git repository owns the directory.
+Choose **Unmapped** to find folders in either category without a manual assignment.
+Use **Mappings** to [assign them to a project](docs/configuration.md#repository-worktree-and-directory-views).
 
-The local heuristic remains the default. The optional Haiku classifier uses the v5 prompt. On 12 fresh random development tasks, Haiku matched 11 task types and 4 scopes. None of the 12 warranted a queue flag, so this sample could not measure how often Haiku misses one. [Class, scope, and verdict results, including follow-ups](docs/classifier.md#how-it-was-tested)
+## Investigate a task
 
-## Prices and report files
+In the demo’s **API cost** view, choose **Exploration** for January 2026 under **Pending trials**.
+Select the frost-alarm request in the review queue. Of its **$179.23** estimated cost,
+**$159.02** came from cache writes across 72 calls. Pricing those calls at Sonnet 5.5 rates
+gives **$23.57**. A trial can tell you whether that model handles the task well.
 
-**Dollar estimates use the [bundled local price table](ccmonitor/assets/pricing.json)**, a dated snapshot of Anthropic list prices. To use your own rates, pass `--pricing FILE` with `--cost` or set a [personal pricing default](docs/configuration.md#use-your-own-rates). Token counts come from the transcripts. **Total tokens** includes cache reads and both cache-write durations. **Excl. reads** omits cache reads.
+![Task 1 compares Opus 4.1 with a Sonnet 5.5 trial at $23.57 and breaks down usage by token type](docs/images/demo-review-queue-detail.png)
 
-| File | Contents |
-|---|---|
-| `usage.json` | Totals, findings, thread references, and recorded compactions. A scan with `--cost` also saves the effective price table, including negotiated rates. |
-| `tasks.json` | Request excerpts, labels, confidence, model-fit verdicts, and task totals. |
-| `calls.csv` | Per-call usage, thread reference, and task ownership. An empty owner means the call is unattributed. |
-| `dashboard.html` | Standalone dashboard built from the task and call reports, using saved rates from `usage.json` when available. |
+- Open **Tasks → All tasks** to search by task number, ID or embedded request text.
+  To search excerpts from unflagged tasks, rebuild the dashboard with `--include-requests`.
+- **Efficiency → Context history** shows how prompts grew and where compactions occurred.
+  [Cache diagnostics](docs/configuration.md#efficiency-diagnostics) estimate possible overlap.
+  The counters cannot identify exactly which content was reused.
+- In **Compare & review**, choose an alternative model and adjust **Extra main-thread usage**.
+  Save **Try next time** to record a plan. You still choose the model in Claude Code.
+  After trying the change, rescan both tasks and open **Recommendations → My reviews** to
+  [record the outcome](docs/configuration.md#model-comparisons-and-personal-reviews).
+- **Trends → Monthly review** shows changes by task type. **Trial outcomes** shows whether a
+  recorded change reduced estimated cost and delivered an acceptable result.
 
-[Contributor checks](CONTRIBUTING.md) · [Report a security issue](SECURITY.md)
+Treat flags as leads for investigation. In a [comparison with one reviewer](docs/classifier.md#default-heuristic-against-the-same-frozen-labels),
+the default queue caught 9 of 14 flagged tasks in the random sample and 5 of 19 in the follow-up sample.
+The confidence score applies to the task type. It does not predict whether a cheaper model will succeed.
+
+## Report files and privacy
+
+Keep the three data files from each scan together. `usage.json` holds the summary, `tasks.json`
+contains labels and request excerpts, and `calls.csv` lists individual calls. You can rebuild
+the HTML from these files without rescanning the transcripts.
+
+```sh
+python3 -m ccmonitor dashboard \
+  --from out/local --mode subscription
+```
+
+- A scan with `--cost` saves the [effective rates](docs/configuration.md#use-your-own-rates) in
+  `usage.json`, including custom prices. [Partial estimates](docs/configuration.md#partial-estimates)
+  list excluded models and call counts. Token totals still include every call.
+- Choose **Settings → Share counts only → Download aggregate.json** to export counts for the selected
+  projects and UTC dates. Share only that file. It omits prompts, project names, IDs and prices.
+  Months and usage volumes can still be sensitive. For a fresh counts-only scan from the CLI,
+  use `report --aggregate-only` with a separate output directory.
+- Decisions live in browser storage. [Export reviews](docs/configuration.md#saving-and-recovering-reviews)
+  before moving the HTML, switching browsers or clearing browser data.
+- Optional [Claude CLI and Bedrock classification](docs/configuration.md#choose-a-classifier)
+  can send excerpts to a provider. Check [what leaves your machine](docs/network.md) and use
+  `--dry-run` to estimate request and token counts before sending anything.
+
+## Help and contributing
+
+[Configuration guide](docs/configuration.md) · [Report an issue](https://github.com/lilabrooks/claude-code-monitor/issues) · [Security reports](SECURITY.md) · [Contributor checks](CONTRIBUTING.md) · [MIT license](LICENSE)

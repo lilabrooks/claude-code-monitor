@@ -3,16 +3,19 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import re
 import sys
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from importlib.resources import files
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from . import context_history
-from .classify import EFFORTS, SIZES, TIERS, TIER_EXAMPLE, policy_for, tier_of
+from . import context_history, repositories
+from .analyze import BIG_RESULT_TOKENS, CHARS_PER_TOKEN, REBUILD_MIN_TOKENS
+from .classify import EFFORTS, POLICY, SIZES, TIERS, TIER_EXAMPLE, policy_for, tier_of
 from .config import add_config_options, load_config
 from .monthly import TOKEN_COLUMNS, monthly_reviews
 from .monthly_narrative import add_narratives
@@ -48,7 +51,7 @@ def _friendly(model):
     return model.removeprefix("claude-").replace("-", " ", 1).replace("-", ".").title()
 
 
-def _task_row(row, number):
+def _task_row(row, number, include_requests):
     source = row["source"]
     if source.startswith("inherited"):
         label = "Inherited"
@@ -61,36 +64,155 @@ def _task_row(row, number):
     data = dict(id=row["id"], n=number, c=row["class"], s=row["size"], m=row["model"],
                 e=row["effort"], src=label, labelSource=source, conf=row["confidence"],
                 date=row["ts"][:10], flag=row["verdict"] == "over-provisioned", days={}, pricesByDay={})
+    data["verdict"] = row["verdict"]
+    data["reviewKey"] = row.get("review_key") or hashlib.sha256(("legacy:" + row["id"]).encode()).hexdigest()
+    data["requested"] = context_history.utc_stamp(datetime.fromisoformat(row["ts"]))
+    data["whole"] = row.get("task_calls") == row["calls"]
+    data["tier"] = tier_of(row["model"])
+    data["alternatives"] = {}
+    observed = []
+    for pair, share in row.get("config_mix", {}).items():
+        model, effort = pair.rsplit(" / ", 1)
+        observed.append([_friendly(model), effort, share])
+    data["observed"] = observed
+    if data["flag"] or include_requests:
+        data.update(request=row["prompt"] or "No written request in the report.",
+                    offer=row.get("accepted_offer"), unclear=row.get("route") == "uncertain")
     options = []
     if data["flag"]:
+        data["mainByDay"] = Counter()
         options = _trials(row)
-        observed = []
-        for pair, share in row["config_mix"].items():
-            model, effort = pair.rsplit(" / ", 1)
-            observed.append([_friendly(model), effort, share])
         if not observed:
             observed.append([_friendly(row["model"]), row["effort"], 1])
-        data.update(request=row["prompt"] or "No written request in the report.",
-                    offer=row.get("accepted_offer"), unclear=row.get("route") == "uncertain",
-                    why=row["reasons"], observed=observed,
+        data["suggested"] = options[0][1] if len(options) == 1 else None
+        data.update(why=row["reasons"],
                     trials=[[size, _friendly(model), effort] for size, model, effort, _ in options])
     return data, options
 
 
-def _cost(book, model, endpoint, usage):
-    parts = book.cost(ModelId(model, model, endpoint), usage)
+def _cost(parts):
     return None if parts is None else round(parts["total"] * 1_000_000_000)
 
 
-def snapshot(report_dir, book, *, threads=None):
-    rows = json.loads((report_dir / "tasks.json").read_text(encoding="utf-8"))
+def _components(parts):
+    """Round running subtotals so components reconcile with the per-call nanodollar total."""
+    if parts is None:
+        return None
+    values = []
+    amounts = [parts[key] for key in TOKEN_COLUMNS]
+    previous = 0
+    for end in range(1, len(amounts) + 1):
+        subtotal = round(sum(amounts[:end]) * 1_000_000_000)
+        values.append(subtotal - previous)
+        previous = subtotal
+    return values
+
+
+def _price_call(task, day, model, actual, worker, trials, quote):
+    """Keep all known spend, but compare every policy option on the same calls."""
+    prices = task["pricesByDay"].setdefault(day, [None] * (1 + len(trials)))
+    if trials and not worker:
+        task["mainByDay"][day] += 1
+    if actual is not None:
+        prices[0] = (prices[0] or 0) + actual
+        targets = [model if worker else _capped_model(model, ceiling) for *_, ceiling in trials]
+        amounts = [quote(target) for target in targets]
+        if None not in amounts:
+            for i, value in enumerate(amounts, 1):
+                prices[i] = (prices[i] or 0) + value
+            return
+
+    # A missing recorded rate takes precedence. Never count a call twice if
+    # several scope options need the same missing price.
+    gap = task.setdefault("gaps", {}).setdefault(day, dict(
+        recorded=Counter(), policy=Counter(), unmatched=0, excludedCost=0, excludedMain=0))
+    if actual is None:
+        gap["recorded"][model] += 1
+    else:
+        gap["policy"].update({m for m, value in zip(targets, amounts) if value is None})
+        gap["unmatched"] += 1
+        gap["excludedCost"] += actual
+    if trials and not worker:
+        gap["excludedMain"] += 1
+
+
+def _label_projects(projects, include_names):
+    """Resolve labels across the full report before the browser filters any calls."""
+    names = [re.split(r"[/\\]", path.rstrip("/\\"))[-1].strip() if include_names and known else ""
+             for path, known in projects]
+    counts = Counter(names)
+    # Labels are also filter keys. Reserve literal names such as "api (Project 1)".
+    reserved = set(names)
+    labels = {}
+    for number, (name, project) in enumerate(zip(names, projects), 1):
+        label = name
+        if not name or counts[name] > 1:
+            suffix = f"Project {number}"
+            label = f"{name} ({suffix})" if name else suffix
+            while label in reserved:
+                suffix = f"[{suffix}]"
+                label = f"{name} {suffix}" if name else suffix
+            reserved.add(label)
+        labels[project] = label
+        for event in projects[project]:
+            event["project"] = label
+    return labels
+
+
+def _project_views(tasks, labels, buckets, scope):
+    """Reuse whole single-project tasks. Only mixed tasks need extra daily prices in the HTML."""
+    views = {}
+    for project, rows in buckets.items():
+        parts = {}
+        for tid, totals in rows.items():
+            task = tasks[tid]
+            if totals["days"] != task["days"]:
+                # A worker-only slice has no main model to change. Keep the original
+                # task identity and classification for reviews across projects.
+                totals.update(whole=False, flag=task["flag"] and bool(totals["mainByDay"]))
+                parts[task["n"]] = totals
+        identity = context_history.project_id(scope, *project) if project[0] else None
+        views[labels[project]] = dict(parts=parts, id=identity)
+    return views
+
+
+def _digest(value):
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def rates_digest(book):
+    return _digest(book.table())
+
+
+def _check_month(reviews, month, expected):
+    if month not in reviews:
+        raise ValueError("Choose a month in this report.")
+    if expected is not None and expected != _digest(reviews[month]):
+        raise ValueError("Monthly figures differ from the dashboard. Check the report directory and preview again.")
+
+
+def snapshot(report_dir, book, *, report=None, threads=None, inspection=None, include_requests=False, models=()):
+    if report is None:
+        report = _read_report(report_dir)
+    task_bytes = (report_dir / "tasks.json").read_bytes()
+    if "tasks_sha256" in report and report["tasks_sha256"] != hashlib.sha256(task_bytes).hexdigest():
+        raise ValueError("tasks.json does not match tasks_sha256 in usage.json. Use files from the same scan.")
+    rows = json.loads(task_bytes)
     tasks = {}
     trials = {}
+    projects, sessions = {}, {}
+    buckets = defaultdict(dict)
+    review_keys = set()
     for n, row in enumerate(rows, 1):
         tid = row["id"]
         if tid in tasks:
             raise ValueError("Duplicate task ID in tasks.json; regenerate the reports with distinct task IDs.")
-        tasks[tid], trials[tid] = _task_row(row, n)
+        tasks[tid], trials[tid] = _task_row(row, n, include_requests)
+        key = tasks[tid]["reviewKey"]
+        if not re.fullmatch(r"[0-9a-f]{64}", key) or key in review_keys:
+            raise ValueError("Invalid or duplicate task review key. Run a fresh scan.")
+        review_keys.add(key)
 
     with (report_dir / "calls.csv").open(encoding="utf-8", newline="") as f:
         reader = csv.DictReader(f)
@@ -98,6 +220,9 @@ def snapshot(report_dir, book, *, threads=None):
             raise ValueError("Regenerate the reports with this version of ccmonitor to include call ownership.")
         if threads is not None and not {"context_thread", "cache_write_ttl_known"} <= set(reader.fieldnames):
             raise ValueError("Context history and calls.csv are from different scans. Regenerate the reports together.")
+        if inspection is not None:
+            signals = {"possible_overlap", "model_switch", "session_start", "max_tokens_stop"}
+            inspection["signals"] = signals <= set(reader.fieldnames)
         for call in reader:
             tid = call["task_id"]
             if not tid and tid not in tasks:
@@ -110,23 +235,73 @@ def snapshot(report_dir, book, *, threads=None):
             timestamp = datetime.fromisoformat(call["ts"]).astimezone(timezone.utc)
             day = timestamp.date().isoformat()
             values = [int(call[k]) for k in TOKEN_COLUMNS]
-            daily = task["days"].setdefault(day, [0] * 6)
-            for i, value in enumerate([1, *values]):
-                daily[i] += value
-
+            path = call.get("project") or ""
+            # In older exports an encoded transcript folder can stand in for
+            # a missing cwd. Only absolute paths can be trusted as directories.
+            known = (call["project_cwd_known"] == "1" if "project_cwd_known" in call
+                     else bool(re.match(r"^(?:/|[A-Za-z]:[/\\]|\\\\)", path)))
+            project = (path, known and bool(path))
+            targets = [task]
+            if inspection is not None:
+                rows_by_task = buckets[project]
+                if tid not in rows_by_task:
+                    rows_by_task[tid] = dict(days={}, pricesByDay={}, mainByDay=Counter(), gaps={}, alternatives={})
+                targets.append(rows_by_task[tid])
             model = call["model"]
             usage = Usage(*values)
-            if threads is not None:
-                context_history.add_call(threads, call, timestamp, task["n"], usage)
-            actual = _cost(book, model, call["endpoint"], usage)
-            prices = task["pricesByDay"].setdefault(day, [0] * (1 + len(trials[tid])))
-            amounts = [actual]
-            for _, _, _, ceiling in trials[tid]:
-                target = model if call["is_subagent"] == "1" else _capped_model(model, ceiling)
-                amounts.append(actual if target == model else _cost(book, target, call["endpoint"], usage))
-            for i, value in enumerate(amounts):
-                prices[i] = None if value is None or prices[i] is None else prices[i] + value
+            endpoint = call["endpoint"]
+            mid = ModelId(call.get("model_raw") or model, model, endpoint)
+            speed = call.get("speed") or ""
+            parts = book.cost(mid, usage, speed=speed)
+            actual = _cost(parts)
+            recorded = model if actual is not None else book.unpriced_label(mid, speed=speed)
+            worker = call["is_subagent"] == "1"
 
+            def quote(target):
+                if target == model:
+                    return actual
+                return _cost(book.cost(ModelId(mid.raw, target, endpoint), usage, speed=speed))
+
+            for bucket in targets:
+                daily = bucket["days"].setdefault(day, [0] * 6)
+                for i, value in enumerate([1, *values]):
+                    daily[i] += value
+                _price_call(bucket, day, recorded, actual, worker, trials[tid], quote)
+            # Price before aggregating so thresholds, endpoints and cache durations
+            # match recorded costs. Interactive alternatives use priced main calls only.
+            if models and tid and not worker and actual is not None:
+                totals = [bucket["alternatives"].setdefault(day, [0] * len(models)) for bucket in targets]
+                for i, target in enumerate(models):
+                    price = quote(target)
+                    for amounts in totals:
+                        if amounts[i] is not None:
+                            amounts[i] = None if price is None else amounts[i] + price
+            if threads is not None or inspection is not None:
+                event = context_history.call_event(call, timestamp, task["n"], usage)
+                projects.setdefault(project, []).append(event)
+                event.update(parts=_components(parts), cost=actual)
+                if speed == "fast":
+                    event["speed"] = speed
+                if recorded != model:
+                    event["unpriced"] = recorded
+                if endpoint in ("regional", "global"):
+                    event["endpoint"] = endpoint
+                if threads is not None:
+                    thread = threads.get(call.get("context_thread"))
+                    if thread is None:
+                        raise ValueError("Context history and calls.csv are from different scans. Regenerate the reports together.")
+                    thread["events"].append(event)
+                else:
+                    event["session"] = sessions.setdefault(call.get("session"), f"Session {len(sessions) + 1}")
+                    inspection["legacy"].append(event)
+
+    labels = _label_projects(projects, inspection is None or inspection["projectNames"])
+    if inspection is not None:
+        inspection["projects"] = _project_views(tasks, labels, buckets, inspection.get("projectScope", ""))
+        catalog = report.get("project_catalog", {})
+        for view in inspection["projects"].values():
+            if view["id"] in catalog:
+                view["info"] = repositories.display_info(catalog[view["id"]], inspection["projectNames"])
     for row in rows:
         days = tasks[row["id"]]["days"].values()
         counts = [sum(day[i] for day in days) for i in range(6)]
@@ -137,21 +312,58 @@ def snapshot(report_dir, book, *, threads=None):
     return list(tasks.values())
 
 
-def render(report_dir, destination, book, *, report=None, summarize_month=None, model=None, region=None):
+def render(report_dir, destination, book, *, report=None, summarize_month=None, model=None, region=None,
+           include_requests=False, include_project_names=True, available_models=None, mode=None, price_origin=None,
+           expect_month=None):
     if destination.suffix.lower() != ".html":
         raise ValueError("Choose an .html output file.")
     if report is None:
         report = _read_report(report_dir)
+    source = report.get("source", {})
+    filters = source.get("filters", {})
+    fallback = [source.get("projects_dir") or str(report_dir.resolve()), filters.get("project"), filters.get("entrypoint")]
+    scope = report.get("review_scope") or hashlib.sha256(json.dumps(fallback).encode()).hexdigest()
     threads = context_history.timeline(report["context_threads"]) if "context_threads" in report else None
-    data = snapshot(report_dir, book, threads=threads)
+    inspection = dict(requests=include_requests, projectNames=include_project_names, legacy=[], projectScope=scope,
+                      rebuildMin=REBUILD_MIN_TOKENS, resultMin=BIG_RESULT_TOKENS, charsPerToken=CHARS_PER_TOKEN)
+    models = list(dict.fromkeys(available_models)) if available_models else list(book.models)
+    if any(not name.strip() for name in models):
+        raise ValueError("Provide a nonempty model ID for --available-model.")
+    data = snapshot(report_dir, book, report=report, threads=threads, inspection=inspection, include_requests=include_requests,
+                    models=models)
+    digest = rates_digest(book)
+    saved = source.get("pricing_table") == book.table()
+    bundled = book.table() == PriceBook().table()
+    inspection["reporting"] = dict(mode=mode, generated=report.get("generated_at"),
+                                   confidence=source.get("min_confidence"), limitedModels=bool(available_models),
+                                   since=filters.get("since"), until=filters.get("until"),
+                                   known="since" in filters and "until" in filters,
+                                   bundled=bundled, verified="tasks_sha256" in report,
+                                   ratesDigest=digest, priceOrigin=price_origin, ratesSaved=saved,
+                                   namesHiddenAtScan=source.get("include_project_names") is False,
+                                   needsPricing=not saved and (not bundled or "pricing_table" in source),
+                                   repriced=source.get("pricing_sha256", digest) != digest or
+                                   ("pricing_table" in source and not saved))
+    settings = dict(scope=scope, legacyScopes=report.get("review_legacy_scopes", []),
+                    models=[dict(id=m, name=_friendly(m) if m.startswith("claude-") else m, tier=tier_of(m),
+                                 example=m in TIER_EXAMPLE.values()) for m in models],
+                    efforts=EFFORTS, classes=sorted(POLICY), policy=POLICY)
     history = {"available": threads is not None, "threads": list((threads or {}).values())}
     for thread in history["threads"]:
         thread["events"].sort(key=lambda event: event["ts"])
     reviews = monthly_reviews(data, report)
+    # Bind commands to the exact preview, even if a later scan replaces all three files.
+    if summarize_month:
+        _check_month(reviews, summarize_month, expect_month)
+    inspection["reporting"]["monthDigests"] = {m: _digest(row) for m, row in reviews.items()}
     add_narratives(reviews, report_dir, summarize_month, model, region)
-    template = files("ccmonitor").joinpath("assets", "dashboard.html").read_text(encoding="utf-8")
+    assets = files("ccmonitor").joinpath("assets")
+    template = assets.joinpath("dashboard.html").read_text(encoding="utf-8")
+    for script in ("inspection", "projects", "organization", "reviews", "trends", "navigation", "settings"):
+        template = template.replace(f"__{script.upper()}_JS__", assets.joinpath(f"{script}.js").read_text(encoding="utf-8"))
     # Substitute once so neither transcript nor model text can act as a template marker.
-    payloads = {"__TASKS_JSON__": data, "__MONTHLY_JSON__": reviews, "__CONTEXT_JSON__": history}
+    payloads = {"__TASKS_JSON__": data, "__MONTHLY_JSON__": reviews, "__CONTEXT_JSON__": history,
+                "__INSPECTION_JSON__": inspection, "__REVIEW_SETTINGS__": settings}
 
     def encode(match):
         return json.dumps(payloads[match[0]], separators=(",", ":"), allow_nan=False).replace("<", "\\u003c")
@@ -192,6 +404,45 @@ def _dashboard_prices(report, override, default):
     return PriceBook(default)
 
 
+def add_render_options(parser):
+    parser.add_argument("--include-requests", action="store_true",
+                        help="embed request excerpts for all tasks in the HTML (default: flagged only)")
+    names = parser.add_mutually_exclusive_group()
+    # Distinguish an explicit request for names from the default for --aggregate-only.
+    names.add_argument("--include-project-names", action="store_true", default=None,
+                       help="show project directory names in the HTML (default). Only duplicates get numbers")
+    names.add_argument("--hide-project-names", dest="include_project_names", action="store_false", default=None,
+                       help="use numbered project labels instead of directory names in the HTML")
+    parser.add_argument("--available-model", action="append", metavar="MODEL_ID",
+                        help="limit interactive comparisons to this model ID (repeatable, default: all priced models)")
+    parser.add_argument("--mode", choices=("api", "subscription", "bedrock", "task"),
+                        help="initial reporting mode for Overview and Trends")
+
+
+def build_dashboard(args, report_dir, destination, prices, report):
+    try:
+        names = args.include_project_names
+        if names is None:
+            names = report.get("source", {}).get("include_project_names", True)
+        render(report_dir, destination, prices, report=report, summarize_month=getattr(args, "summarize_month", None),
+               model=getattr(args, "summary_model", None), region=args.aws_region, mode=args.mode,
+               include_requests=args.include_requests, include_project_names=names is True, price_origin=args.price_origin,
+               available_models=args.available_model, expect_month=getattr(args, "expect_month", None))
+    except (OSError, ValueError, KeyError, RuntimeError) as error:
+        print(f"Dashboard: {error}", file=sys.stderr)
+        return 1
+    print(f"Open {destination.resolve()} in your browser.")
+    if getattr(args, "open", False):
+        import webbrowser
+        try:
+            opened = webbrowser.open(destination.resolve().as_uri())
+        except (OSError, webbrowser.Error):
+            opened = False
+        if not opened:
+            print("Could not launch a browser. The report is ready at the path above.", file=sys.stderr)
+    return 0
+
+
 def dashboard_main(argv):
     parser = argparse.ArgumentParser(prog="ccmonitor dashboard", description=__doc__)
     add_config_options(parser)
@@ -199,6 +450,9 @@ def dashboard_main(argv):
                         help="directory containing tasks.json and calls.csv (default: out)")
     parser.add_argument("--output", type=Path, help="HTML destination (default: REPORT_DIR/dashboard.html)")
     parser.add_argument("--pricing", type=Path, help="override the saved report rates with a local USD price table")
+    parser.add_argument("--expect-pricing", metavar="SHA256", help="require the same rates as the displayed dashboard")
+    parser.add_argument("--expect-month", metavar="SHA256", help="verify monthly figures before preview or commentary")
+    add_render_options(parser)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--summarize-month", metavar="YYYY-MM",
                       help="generate or reuse a Bedrock narrative for this month")
@@ -211,21 +465,31 @@ def dashboard_main(argv):
         parser.error("--summarize-month and --summary-model must be used together")
     if args.aws_region and not args.summarize_month:
         parser.error("--aws-region requires --summarize-month")
+    if args.expect_month and not (args.summarize_month or args.preview_month):
+        parser.error("--expect-month requires --preview-month or --summarize-month")
     destination = args.output or args.report_dir / "dashboard.html"
     try:
         config = load_config(args.config, args.no_config)
         report = _read_report(args.report_dir)
         prices = _dashboard_prices(report, args.pricing, config.pricing or DEFAULT_PRICING)
+        source = report.get("source", {})
+        args.price_origin = ("explicit" if args.pricing else "saved" if "pricing_table" in source
+                             else "configured" if config.pricing else "bundled")
+        digest = rates_digest(prices)
+        if args.expect_pricing is not None and digest != args.expect_pricing:
+            raise ValueError("Rates differ from the dashboard. Supply its original --pricing file or rebuild and preview again.")
+        if "tasks_sha256" not in report:
+            print("Dashboard: unverified legacy tasks. No tasks_sha256 in usage.json.", file=sys.stderr)
+        if source.get("pricing_sha256", digest) != digest:
+            if not args.pricing and not args.expect_pricing:
+                raise ValueError("Rates differ from this scan. Pass --pricing explicitly to restore or change them.")
+            print("Dashboard: rates differ from this scan. Estimates have been recalculated.", file=sys.stderr)
         if args.preview_month:
-            reviews = monthly_reviews(snapshot(args.report_dir, prices), report)
-            if args.preview_month not in reviews:
-                raise ValueError("Choose a month in this report.")
+            reviews = monthly_reviews(snapshot(args.report_dir, prices, report=report), report)
+            _check_month(reviews, args.preview_month, args.expect_month)
             print(json.dumps(reviews[args.preview_month], sort_keys=True, indent=2))
             return 0
-        render(args.report_dir, destination, prices, report=report, summarize_month=args.summarize_month,
-               model=args.summary_model, region=args.aws_region)
     except (OSError, ValueError, KeyError, RuntimeError) as error:
         print(f"Dashboard: {error}", file=sys.stderr)
         return 1
-    print(f"Open {destination.resolve()} in your browser.")
-    return 0
+    return build_dashboard(args, args.report_dir, destination, prices, report)

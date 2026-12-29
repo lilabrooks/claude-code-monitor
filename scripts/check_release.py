@@ -10,7 +10,7 @@ from pathlib import Path, PurePosixPath
 
 # Git blob IDs from the audited public data. Review content before updating these.
 PUBLIC_DATA = {
-    "ccmonitor/assets/pricing.json": "a84c5c77c2fc18806e77209081575a29a997cbab",
+    "ccmonitor/assets/pricing.json": "55523a080abf8ca82b0e6cd173c94cdfb08b3d6b",
     "pricing.json": "cc522c7a9abf4b6b04513598bf0d154a9866ae84",
     "examples/demo/projects/orchard/archive-season.jsonl": "f1408163b69ece8b60b9495ef065d5d6248b6612",
     "examples/demo/projects/orchard/demo.jsonl": "72d049ff89b6d8a720cfe21f97ac7e09dd4795b4",

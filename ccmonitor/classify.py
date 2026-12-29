@@ -23,6 +23,8 @@ two) and never tightens it. ``size_source`` says which one a verdict used.
 from __future__ import annotations
 
 import bisect
+import hashlib
+import json
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -722,6 +724,16 @@ def task_id(t: Task) -> str:
     return t.tid or f"{t.session_id}@{t.ts}"
 
 
+def _review_key(t: Task) -> str:
+    """A report ID can gain a suffix on later scans. Never match feedback by row or text."""
+    if t.session_id and t.uuid:
+        identity = ["record", t.session_id, t.uuid]
+    else:
+        # Prefer losing a match to reusing a decision for a different UUID-less task.
+        identity = ["fallback", task_id(t), t.calls[0].key]
+    return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
 def clean_prompt(prompt: str | None) -> str:
     return re.sub(r"\s+", " ", _STRIP.sub(" ", prompt or "")).strip()
 
@@ -1007,7 +1019,7 @@ def fit_report(ds: Dataset, min_confidence: float = 0.5, overrides: dict | None 
             if win:
                 short_reason = r.reason.removesuffix(" or cwd unknown")
                 rows.append({
-                    "id": tid, "ts": t.ts, "session": t.session_id,
+                    "id": tid, "ts": t.ts, "session": t.session_id, "review_key": _review_key(t),
                     "project": next((c.project for c in win), ""), "prompt": "",
                     "class": UNKNOWN_CLASS, "size": UNKNOWN_SCOPE, "size_source": "omitted", "confidence": 0.0,
                     "source": "omitted", "route": r.kind, "route_reason": r.reason, "inherited_from": None,
@@ -1086,7 +1098,7 @@ def fit_report(ds: Dataset, min_confidence: float = 0.5, overrides: dict | None 
         else:
             v, reasons = verdict_for_size(cls, model, effort, size, relax_only=size_source == "footprint")
         rows.append({
-            "id": tid, "ts": t.ts, "session": t.session_id,
+            "id": tid, "ts": t.ts, "session": t.session_id, "review_key": _review_key(t),
             "project": t.project if ds.project is None else next((c.project for c in win), t.project),
             "prompt": clean_prompt(t.prompt)[:160],
             "accepted_offer": r.offer[:160] if r.kind == "accept" else "",

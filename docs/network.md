@@ -5,8 +5,11 @@ With the default heuristic classifier and local files, a scan makes **zero outbo
 | Operation | Network activity |
 |---|---|
 | Scan transcripts, count tokens, estimate costs | Reads files under `~/.claude/projects` or `--projects-dir` and a local price table. No price lookup, billing API, telemetry, or update check. |
+| Run `report` | Uses the scan's configured classifier and builds the dashboard. Only `--open` launches a browser with the local file URL. |
+| Run `today`, `top`, `compare` or `report --aggregate-only` | Reads local transcripts and skips model classification even if configured. The quick summaries use a local price table. The aggregate export skips pricing. |
 | Generate or open the dashboard locally | Writes one HTML file with its data, styles, and JavaScript embedded. Opening it from disk, filtering, and inspecting tasks or per-call context history require no server or external assets. |
-| Read Monthly review or run `dashboard --preview-month YYYY-MM` | Computes or displays monthly aggregates locally. Opening the button never contacts a provider. |
+| Compare models, save a review or record an outcome | Computes prices locally and saves choices in browser storage. You can export or import a local JSON backup. No provider receives the reviews. |
+| Read Monthly review or run `dashboard --preview-month YYYY-MM` | Computes monthly aggregates and a plain-language explanation locally. Opening the button never contacts a provider. |
 | Generate a narrative with `dashboard --summarize-month YYYY-MM --summary-model MODEL_ID` | On a cache miss the CLI sends the selected and previous periods’ aggregates and fixed review instructions directly to Bedrock. |
 | Preview model classification with `--dry-run` | Reads local transcripts and any matching cache. Prints estimated request and token counts without starting Claude or connecting to AWS. |
 | Classify with `bedrock` | The Python process sends eligible, uncached task excerpts to the Bedrock Messages API through the optional Anthropic SDK. |
@@ -39,7 +42,21 @@ The direct Bedrock request contains date windows, coverage status, counts of act
 
 ## Local files and installation
 
+**Settings → Share counts only** creates a local download for the selected projects and UTC dates, including every task type and label source. A separate CLI scan with `report --aggregate-only` writes the same format to `aggregate.json` using the CLI filters. Its fields are fixed UTC month labels, a format version and counts of tasks, calls and tokens. It contains no excerpts, IDs, model names, project paths, rates or costs. Usage volumes can still reveal activity. Share only that file, especially if the output directory holds older private reports.
+
+A full scan runs local `git rev-parse` in existing recorded directories. It reads the checkout root and shared Git directory without contacting a remote or reading remote URLs. The project catalog in `usage.json` contains scoped identifiers, short names and status. The HTML uses those identifiers to combine directories. Numbered mode omits the directory, repository and worktree names from this metadata. Directory names already in request text can still appear.
+
+The browser stores the grouping view, manual mappings and any custom labels separately from review backups. The browser also stores saved project group names and opaque project references, reporting mode, queue preferences and daily and session spending thresholds separately from review backups. Limits are evaluated on Overview and in **Trends → Projects & days** without a background service. Pricing and privacy fields in **Settings** build a local command. Copying it puts the entered paths and model IDs on your clipboard. Completion marks are part of the local review and its JSON backup.
+
 Reports under `--out` can contain request excerpts, model-generated reasons, paths, identifiers, and usage. With `--cost`, `usage.json` also contains a copy of the effective price table, including any private rates. Sharing the HTML shares its embedded data, including flagged requests hidden by the current filters and the UTC timestamps, token usage, and compaction events on each reported thread.
+
+The dashboard includes per-call model, effort, token costs and diagnostic signals. It records error times and large tool-result times and sizes without embedding the error messages or tool output in those diagnostics. Project labels include short repository, worktree and directory names by default. A recorded parent can help distinguish historical folders. Use `--hide-project-names` with `report` or `dashboard` to replace those labels with numbers. `--include-requests` includes every available task excerpt and accepted offer, including unflagged tasks. The `report` command also records the project-name preference in `usage.json` for rebuilds. The CSV still contains the original project values. Search and filters cannot redact it. Request excerpts can themselves contain paths, tool output or sensitive data.
+
+The HTML also includes model IDs and per-task daily comparison costs for the selected alternatives. These values can reveal private rates. By default the choices include all models in your price table. Use `--available-model` to limit them.
+
+If a browser journal has invalid rows, the dashboard preserves a private copy before replacing it. **Download private original** can include invalid records or extra fields. This file is separate from a validated review backup.
+
+Review storage and exported backups contain hashed collection and task identifiers, selected models and effort, usage assumptions, decisions, preferred task types, reported outcomes and linked follow-up task references. They omit request text, transcript paths, raw session IDs and pricing tables. Treat backups as private. The scanner, classifiers and monthly narrative generator do not read them. Regenerating or sharing the HTML does not embed your reviews.
 
 Model runs append labels, reasons, task identifiers, and cache keys to local `classify-cache*.jsonl` files: `classify-cache.jsonl` for unrestricted runs and one `classify-cache.scope-<hash>.jsonl` per `--project` value. A scoped run never reads another scope's file or rows, because an answer can be shaped by the other tasks in its batch. Rows from older classifier versions are ignored, not deleted. These files have no automatic expiry. Files on network mounts or in synced folders follow the storage service's own transfer and retention settings.
 
