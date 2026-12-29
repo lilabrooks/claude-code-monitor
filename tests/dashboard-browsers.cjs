@@ -2,7 +2,7 @@
 // Pass engine names after the HTML path to select a subset, or "chrome" for installed
 // Google Chrome. Set CCM_SCREENSHOTS to an existing directory to save visual evidence.
 const assert = require('node:assert/strict');
-const {openSection, checkAppearance} = require('./dashboard-appearance.cjs');
+const {openSection, checkAppearance, saveFailure} = require('./dashboard-appearance.cjs');
 const path = require('node:path');
 const fs = require('node:fs');
 const { pathToFileURL } = require('node:url');
@@ -19,10 +19,11 @@ async function saveView(page, engine, width, view) {
 
 async function checkViewport(browser, engine, width, height) {
   const context = await browser.newContext({ viewport: { width, height } });
+  let page;
   try {
     // Block external requests while allowing local file navigation in WebKit.
     await context.route(/^https?:\/\//i, route => route.abort());
-    const page = await context.newPage();
+    page = await context.newPage();
     page.setDefaultTimeout(10000);
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
@@ -649,6 +650,9 @@ async function checkViewport(browser, engine, width, height) {
     assert.ok(await page.isVisible('#noMain'));
     assert.ok(await page.isHidden('#compareOptions'));
     assert.deepEqual(errors, []);
+  } catch (error) {
+    await saveFailure(page, 'viewport');
+    throw error;
   } finally {
     await context.close();
   }
@@ -1506,6 +1510,23 @@ async function checkNavigation(browser) {
   }
 }
 
+// Keep a common set of comparisons even if a test failed before the first
+// viewport check. Use fresh contexts without saved reviews or theme overrides.
+async function failureOverviews(browser) {
+  if (!process.env.CCM_FAILURE_SCREENSHOTS) return;
+  for (const viewport of [{width:1280,height:800}, {width:360,height:800}]) {
+    for (const colorScheme of ['light','dark']) {
+      const page = await browser.newPage({viewport, colorScheme, offline:true});
+      try {
+        await page.goto(pathToFileURL(file).href, {waitUntil:'domcontentloaded',timeout:5000});
+        await saveFailure(page, colorScheme + '-overview');
+      } finally {
+        await page.close();
+      }
+    }
+  }
+}
+
 async function main() {
   assert.ok(file, 'supply the path to the generated synthetic demo HTML');
   for (const name of engines.length ? engines : ['chromium', 'firefox', 'webkit']) {
@@ -1513,6 +1534,7 @@ async function main() {
     const browser = await enginesByName[name].launch(name === 'chrome' ? { channel: 'chrome' } : {});
     try {
       await checkAppearance(browser, file);
+      if (browser.browserType().name() === 'chromium') await require('./dashboard-accessibility.cjs')(browser, file);
       await checkSavedNarrative(browser);
       await checkProjectSelection(browser);
       await checkUnpricedSummary(browser);
@@ -1531,6 +1553,10 @@ async function main() {
         await checkViewport(browser, name, width, height);
         console.log(`${name} ${browser.version()} passed at ${width}×${height}`);
       }
+    } catch (error) {
+      // A crashed browser may be unable to take screenshots. Preserve the test failure.
+      await failureOverviews(browser).catch(e => console.warn('Could not capture overviews:', e.message));
+      throw error;
     } finally {
       await browser.close();
     }

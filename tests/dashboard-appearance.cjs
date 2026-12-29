@@ -8,11 +8,23 @@ async function openSection(page, selector) {
   await page.click(selector);
 }
 
+async function saveFailure(page, view) {
+  if (!process.env.CCM_FAILURE_SCREENSHOTS || !page || page.isClosed()) return;
+  try {
+    const engine = page.context().browser().browserType().name();
+    const filename = engine + '-' + page.viewportSize().width + '-' + view + '.png';
+    await page.screenshot({path:path.join(process.env.CCM_FAILURE_SCREENSHOTS,filename), timeout:3000});
+  } catch (error) {
+    console.warn('Could not capture failure screenshot:', error.message);
+  }
+}
+
 async function checkAppearance(browser, file) {
   const context = await browser.newContext({viewport:{width:1280,height:820}, colorScheme:'light'});
+  let page;
   try {
     await context.route(/^https?:/i, route => route.abort());
-    const page = await context.newPage();
+    page = await context.newPage();
     page.setDefaultTimeout(5000);
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
@@ -114,9 +126,12 @@ async function checkAppearance(browser, file) {
     assert.match(await page.innerText('#appearanceStatus'),/this tab only/);
     await expectDark('.hero',true);
     assert.deepEqual(errors,[]);
+  } catch (error) {
+    await saveFailure(page, 'appearance');
+    throw error;
   } finally {
     await context.close();
   }
 }
 
-module.exports = {openSection, checkAppearance};
+module.exports = {openSection, checkAppearance, saveFailure};

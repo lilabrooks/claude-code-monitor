@@ -41,7 +41,7 @@ This synthetic example uses two matched task IDs. Run it with `python3 -B -m doc
 
 ## Test the dashboard
 
-Generate the [README demo](README.md#try-the-demo) first. With Node.js and npm installed, run these commands on macOS or Linux. The first two commands install the pinned test driver and its matching Chromium browser.
+Generate the [README demo](README.md#try-the-demo) first. With Node.js and npm installed, run these commands on macOS or Linux. The first two commands install the pinned test driver, axe-core and the matching Chromium browser.
 
 ```sh
 npm ci --prefix ci --ignore-scripts --no-audit --no-fund
@@ -50,6 +50,10 @@ NODE_PATH="$PWD/ci/node_modules" node tests/dashboard-browsers.cjs out/demo/dash
 ```
 
 On a Linux runner that needs browser system libraries, use `install --with-deps chromium` in the second command. For a full browser run, install `chromium firefox webkit` and omit the final `chromium` argument from the test command. The [browser tests](tests/dashboard-browsers.cjs) cover cost and token views, queue navigation, task details, and savings sorting at four viewport widths.
+
+In Chromium, the [accessibility checks](tests/dashboard-accessibility.cjs) visit all seven sections with Tab and Enter in light and dark mode at desktop and phone widths. They check keyboard focus, accessible names and text contrast. The tests inject axe-core locally. It never ships in the dashboard. Check new controls with a keyboard and screen reader as well.
+
+Set `CCM_FAILURE_SCREENSHOTS=out/browser-failure` on the test command to save light and dark overviews at both widths if a browser check fails. The appearance, accessibility and viewport checks also capture the failing view when possible. CI uploads only the failure PNGs from its synthetic run and keeps them for seven days. Use the synthetic demo for screenshots. A real report can reveal private requests, project names and prices.
 
 [Generated cases](tests/test_dashboard_datasets.py) exercise a quiet first scan, identical requests across six regional projects, 11 flagged requests in four similarly named projects and two full pages of 20 review candidates. The [browser checks](tests/dashboard-datasets.cjs) build those reports from temporary transcripts with the offline classifier. They check the names actually visible on narrow screens, exact selections after removing a project, filter counts and keyboard focus after paging or dismissal.
 
@@ -65,4 +69,6 @@ python3 scripts/check_release.py
 
 The check compares the Git index with the repository’s ignore rules and the audited orchard fixtures and public price table. For an intentional fixture or pricing change, review the new content before updating its recorded Git blob ID in the script.
 
-GitHub Actions tests Python on Linux and Windows, builds a wheel from the source archive, and runs the installed CLI against the demo totals. Chromium runs on every pull request. Dashboard-related changes and manual CI runs also exercise Firefox and WebKit. Gitleaks scans Git history on the runner and redacts findings in its logs. Dependabot checks Python dependencies, GitHub Actions, the browser driver, and the scanner image weekly.
+GitHub Actions runs Python tests on Linux and Windows. The package job runs `python scripts/check_release.py --dist dist` to check that the source archive includes the test suite and its helpers and that the wheel includes the dashboard assets. It installs the wheel outside the checkout, verifies the orchard totals and passes the generated HTML to the browser job.
+
+Chromium runs on every pull request. Dashboard and packaging changes and manual CI runs also exercise Firefox and WebKit. Only runs on `main` can publish the orchard demo to Pages. Gitleaks scans Git history on the runner and redacts findings in its logs. Dependabot checks Python dependencies, GitHub Actions, the browser test dependencies and the scanner image weekly.

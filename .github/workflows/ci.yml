@@ -78,18 +78,27 @@ jobs:
           venv/bin/ccmonitor --no-config --classifier heuristic --projects-dir examples/demo/projects --cost --out report
           venv/bin/ccmonitor dashboard --no-config --from report
       - run: python scripts/check_release.py --report "$RUNNER_TEMP/report"
+      - name: Pass the installed CLI's synthetic dashboard to the browser tests
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: orchard-dashboard
+          path: ${{ runner.temp }}/report/dashboard.html
+          if-no-files-found: error
+          retention-days: 7
       - name: Stage the verified dashboard for Pages
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         run: |
           mkdir "$RUNNER_TEMP/pages"
           cp "$RUNNER_TEMP/report/dashboard.html" "$RUNNER_TEMP/pages/index.html"
       - name: Upload the single-page demo
-        if: github.event_name != 'pull_request'
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: ${{ runner.temp }}/pages
 
   browsers:
     name: Dashboard browsers
+    needs: package
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -111,7 +120,11 @@ jobs:
           engines=chromium
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]] || ! git rev-parse --verify --quiet "${BASE_SHA}^{commit}" >/dev/null; then
             engines="chromium firefox webkit"
-          elif ! git diff --quiet "$BASE_SHA" HEAD -- ccmonitor 'tests/dashboard-*.cjs' tests/test_dashboard_datasets.py tests/test_effort.py tests/test_project_identity.py tests/test_repositories.py tests/test_report_integrity.py examples/demo .github/workflows/ci.yml ci/package.json ci/package-lock.json; then
+          elif ! git diff --quiet "$BASE_SHA" HEAD -- \
+            ccmonitor 'tests/dashboard-*.cjs' 'tests/test_dashboard*.py' tests/test_effort.py \
+            tests/test_project_identity.py tests/test_repositories.py tests/test_report_integrity.py \
+            examples/demo .github/workflows/ci.yml ci/package.json ci/package-lock.json \
+            MANIFEST.in pyproject.toml scripts/check_release.py; then
             engines="chromium firefox webkit"
           fi
           echo "ENGINES=$engines" >> "$GITHUB_ENV"
@@ -120,16 +133,31 @@ jobs:
           npm ci --prefix ci --ignore-scripts --no-audit --no-fund
           read -ra engines <<< "$ENGINES"
           ci/node_modules/.bin/playwright-core install --with-deps "${engines[@]}"
-      - name: Exercise the synthetic dashboard
+      - name: Download the installed CLI's dashboard from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: orchard-dashboard
+          path: ${{ runner.temp }}/report
+          digest-mismatch: error
+      - name: Exercise the packaged dashboard and synthetic scenarios
+        id: dashboard
+        env:
+          CCM_FAILURE_SCREENSHOTS: ${{ runner.temp }}/dashboard-failure
         run: |
-          python -m ccmonitor --no-config --projects-dir examples/demo/projects --cost --out "$RUNNER_TEMP/report"
-          python -m ccmonitor dashboard --no-config --from "$RUNNER_TEMP/report"
           read -ra engines <<< "$ENGINES"
           NODE_PATH="$GITHUB_WORKSPACE/ci/node_modules" node tests/dashboard-browsers.cjs "$RUNNER_TEMP/report/dashboard.html" "${engines[@]}"
+      - name: Keep synthetic screenshots for failed browser checks
+        if: failure() && steps.dashboard.outcome == 'failure'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dashboard-failure-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/dashboard-failure/*.png
+          if-no-files-found: warn
+          retention-days: 7
 
   pages:
     name: Publish orchard demo
-    if: github.event_name != 'pull_request'
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     needs: [package, browsers, secrets, tests]
     runs-on: ubuntu-latest
     timeout-minutes: 10
