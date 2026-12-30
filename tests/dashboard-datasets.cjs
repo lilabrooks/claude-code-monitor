@@ -39,7 +39,72 @@ async function checkReports(browser, dir, width, height, colorScheme) {
     const requests = page.locator('#rows .inspect');
     const tasks = page.locator('#explorerRows .inspect');
 
+    const brief = name => page.goto(pathToFileURL(path.join(dir, 'summaries', name+'.html')).href);
+    await brief('midmonth');
+    assert.match(await text('#briefTrend'), /Feb 1–15 vs Jan 1–15 \(scan day incomplete\).*tokens fell 11%/);
+    assert.equal(await page.locator('.brief-project').count(), 0);
+    assert.doesNotMatch(await text('#briefAction'), /ask for|list of sources/);
+    assert.match(await text('#briefAction'), /Task \d+ .*savings/s);
+    await brief('leaders');
+    assert.match(await text('#briefTrend'), /tokens rose 13%/);
+    assert.match(await text('#briefUsage'), /orchard led with 64\.8% of tokens.*exploration \(49%\)/);
+    assert.match(await text('#briefUsage .task-link'), /Task 13 .*49%/);
+    assert.match(await text('#briefAction'), /Task 16 .*in cider.*For this task only.*Opus 4\.1.*Sonnet 5\.5/s);
+    assert.equal(await page.locator('#previewRows .project-name').first().innerText(), 'cider');
+    for (const mode of ['api', 'bedrock']) {
+      await page.selectOption('#reportMode', mode);
+      assert.match(await text('#briefUsage'), /cider led with 63\.2% of estimated cost/);
+      assert.match(await text('#briefUsage .task-link'), /Highest cost .*Task 16/);
+    }
+    await page.selectOption('#reportMode', 'task');
+    assert.equal(await text('.brief-project'), 'orchard');
+    // Unknown assignment, ties and partial pricing must not invent a cost leader.
+    const outcomes = await page.evaluate(() => {
+      const events = allCalls.filter(e => inPeriod(e.ts));
+      const rows = rankedProjects(events);
+      const usage = [events.length,23479903,0,0,0,0];
+      const project = () => briefProject(rows, false, usage, null)?.textContent ?? null;
+      const original = project();
+      const [first, second] = rows;
+      second.rank.tokens = first.rank.tokens;
+      const tie = project();
+      second.rank.tokens = 1;
+      usage[0]++;
+      const unknown = project();
+      usage[0]--;
+      for (const row of rows) row.rank = eventSpend(row.events);
+      return {original,tie,unknown,withoutTokenRank:project()};
+    });
+    assert.match(outcomes.original, /orchard led with 64\.8%/);
+    assert.equal(outcomes.tie, null);
+    assert.equal(outcomes.unknown, null);
+    assert.equal(outcomes.withoutTokenRank, outcomes.original);
+    await brief('split');
+    assert.doesNotMatch(await text('#previewRows'), /orchard/);
+    assert.equal(await text('.brief-project'), 'orchard');
+    await page.press('.brief-project','Enter');
+    assert.equal(await page.inputValue('#period'), '2026-02');
+    assert.equal(await text('#projectValue'), 'orchard');
+    assert.equal(await text('#briefName'), 'Local summary');
+    assert.equal(await page.locator('.brief-project').count(), 0);
+    assert.match(await text('#briefUsage'), /Task 13 .*76%/);
+    await click('#allProjects');
+    assert.equal(await text('#briefName'), 'AI summary');
+    await click('#briefUsage .task-link');
+    assert.match(await text('#detailTitle'), /Task 13/);
+    await click('#close');
+    assert.match(await text('#briefAction'), /\+2 more/);
+    await click('#briefDetails');
+    assert.match(await text('#detailTitle'), /Task 16/);
+    assert.match(await page.getAttribute('#detailTitle','aria-label'), /cider .*press .*harvest/);
+    await click('#close');
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+
     await open(1);
+    await click('#toggleBrief');
+    assert.match(await text('#briefAction'), /No pending savings/);
+    assert.equal(await page.locator('#briefAction a, #briefAction button').count(), 0);
+    await click('#toggleBrief');
     assert.match(await text('#metrics'), /211[\s\S]*\$0\.00/);
     assert.match(await text('#metrics'), /0% of <\$0\.01 at API rates/);
     assert.match(await text('#reviewPending'), /Explore tasks/);
@@ -97,6 +162,10 @@ async function checkReports(browser, dir, width, height, colorScheme) {
 
     await open(11);
     const fullNames = await page.locator('#previewRows .full-name').allTextContents();
+    await click('#toggleBrief');
+    assert.equal(await page.locator('.brief-project .long-name').getAttribute('title'), fullNames[0]);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    await click('#toggleBrief');
     assert.equal(fullNames.length, 3);
     assert.equal(new Set(fullNames).size, 3);
     const names = page.locator('#previewRows .project-name');
@@ -238,6 +307,8 @@ module.exports = async function checkDatasets(browser) {
     execFileSync('python3', ['-B', '-S', '-c', [
       'import sys',
       'from tests.test_dashboard_datasets import generate, Path',
+      'from tests.test_overview_summary import generate_briefs',
+      'generate_briefs(Path(sys.argv[1]) / "summaries")',
       'for count in (1, 6, 11, 20):',
       '    if generate(Path(sys.argv[1]) / str(count), count): raise RuntimeError(count)'
     ].join('\n'), dir], {cwd:path.join(__dirname, '..')});

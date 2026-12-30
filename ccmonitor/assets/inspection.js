@@ -310,7 +310,9 @@ function inspect(n,view='detailBody'){
  // Announce every selected project, including those behind the compact +N.
  heading.setAttribute('aria-label',[...projects,displayTask(t)].join(' · '));
  const candidate=t.flag&&prices.main;
- const why=candidate?'<h3>Why it was flagged</h3><ul>'+t.why.map(s=>'<li>'+escapeText(flagReason(s,t))+'</li>').join('')+'</ul>':'';
+ const why=candidate?'<h3>Why it was flagged</h3><ul>'+t.why.map(s=>'<li>'+escapeText(flagReason(s,t))+'</li>').join('')+'</ul>'+
+  '<a class="trial-guide" href="https://code.claude.com/docs/en/best-practices#change-the-model-and-effort" target="_blank" rel="noopener noreferrer">'+
+  'How to change the model and effort in Claude Code ↗</a>':'';
  const request=t.unattributed?'Calls without a known task owner.':t.request||'Request excerpt omitted. Rebuild with dashboard --include-requests to include all available excerpts.';
  const trial=candidate?'<div><h3>Policy trial</h3>'+trialConfig(t,prices)+'</div>':'';
  const note=candidate?effortExplanation(t,prices):'';
@@ -330,11 +332,11 @@ function inspect(n,view='detailBody'){
  const comparison=workerOnly?workerComparison(events,cost,models):
   '<div class="compare-detail"><div><h3>Actually used</h3>'+models+'<strong class="cost-est">'+cost+'</strong></div>'+trial+'</div>';
  el('detailBody').innerHTML='<p class="detail-request">'+escapeText(request)+'</p>'+requestContext(t)+
-  (candidate?comparison+note:'')+pricingWarning(prices)+
+  (candidate?comparison+note+why:'')+pricingWarning(prices)+
   '<div class="'+(candidate?'usage-summary':'lead-result')+'"><strong>'+amount+'</strong><div>'+usageLeader(events)+'</div></div>'+
   '<p class="sub" id="detailDates"></p>'+
   '<p class="sub">'+quantity(events.length,'call')+' · '+exact(workers)+' from subagents · '+exact(events.reduce((s,e)=>s+e.context-e.cache_read+e.output,0))+' tokens excl. reads</p>'+
-  (candidate?why:comparison)+
+  (candidate?'':comparison)+
   '<details class="fold" id="taskMetadata"><summary>Classification and request details</summary>'+labels+
   '<p class="sub">'+escapeText(locations.join(', '))+'</p>'+config+id+'</details>'+
   '<details class="fold" id="taskCosts"><summary>Cost and token breakdown</summary>'+costBreakdown(events,false)+'</details>'+

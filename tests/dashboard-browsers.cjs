@@ -44,7 +44,15 @@ async function checkViewport(browser, engine, width, height) {
       ['Overview', 'Projects', 'Tasks', 'Trends', 'Efficiency', 'Recommendations', 'Settings']);
     assert.equal(await page.locator('#metrics .headline').count(), 2);
     assert.match(await text('#previewRows'), /orchard[\s\S]*\$495\.14[\s\S]*\$385\.05/);
-    assert.equal(await page.locator('#summary .help:visible').count(), 2);
+    assert.equal(await page.locator('#summary .help:visible').count(), 3);
+    assert.equal(await text('#briefName'), 'Local summary');
+    assert.ok(await page.isHidden('#briefBody'));
+    await page.press('#toggleBrief', 'Enter');
+    assert.match(await text('#briefTrend'), /Feb vs Jan 2026.*cost fell 44%.*tokens rose 13%/);
+    assert.equal(await text('#briefActionLabel'), 'Recommendation');
+    assert.match(await text('#briefAction'), /Task 1 .*in orchard.*155\.66/s);
+    assert.ok(await fits(), 'local summary extends beyond the viewport');
+    await page.press('#toggleBrief', 'Enter');
     assert.ok(await page.isHidden('#usagePanel'));
     assert.ok(await page.isHidden('#findings'));
     assert.ok(await page.isHidden('#opps'));
@@ -666,6 +674,136 @@ function replaceData(source, id, change) {
   const data = JSON.parse(source.slice(start, end));
   change(data);
   return source.slice(0, start) + JSON.stringify(data).replaceAll('<', '\\u003c') + source.slice(end);
+}
+
+async function checkOverviewSummary(browser) {
+  const html = replaceData(fs.readFileSync(file, 'utf8'), 'inspection-data', inspection => {
+    inspection.reporting.mode = 'subscription';
+    inspection.overviewSummary = {
+      provider:'claude-cli', model:'haiku', period:'2026-02',
+      // Even a legacy response with the right magnitude and wrong sign must
+      // never override the local comparison for any reporting mode.
+      lines:{trend:'Tokens fell 13%.', usage:'Most tokens went to [exploration] and [chore].',
+             shares:{exploration:49,chore:28}},
+    };
+  });
+  const context = await browser.newContext({offline:true, viewport:{width:360,height:820}, colorScheme:'dark'});
+  try {
+    const page = await context.newPage();
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    page.on('request', r => errors.push(r.url()));
+    page.setDefaultTimeout(6000);
+    await page.setContent(html);
+    const text = s => page.innerText(s);
+    assert.equal(await page.inputValue('#period'), '2026-02');
+    assert.equal(await text('#briefName'), 'AI summary');
+    assert.match(await text('#briefTrend'), /Feb vs Jan.*Total tokens rose 13%.*Tokens per active task fell 56%/);
+    assert.match(await text('#briefUsage'), /exploration \(49%\).*chore \(28%\).*Most tokens .*Task 13 .*49%/s);
+    assert.equal(await page.locator('.brief-project').count(), 0);
+    assert.equal(await text('#briefActionLabel'), 'Recommendation');
+    assert.match(await text('#briefAction'), /Task 16 .*in orchard.*For this task only.*Opus 4\.1.*Sonnet 5\.5.*Compare .*\$97\.72/s);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    assert.equal(await page.locator('#briefAction a').count(), 0);
+    await page.press('#briefDetails', 'Enter');
+    assert.match(await text('#detailTitle'), /orchard .*Task 16/);
+    assert.ok(await page.isVisible('#detailBody'));
+    assert.match(await text('#detailBody .compare-detail'), /Opus 4\.1.*Sonnet 5\.5/s);
+    assert.match(await text('#detailBody .effort-explanation'), /\$97\.72/);
+    assert.match(await text('#detailBody'), /Why it was flagged/);
+    const guide = page.locator('#detailBody .trial-guide');
+    assert.equal(await guide.getAttribute('href'), 'https://code.claude.com/docs/en/best-practices#change-the-model-and-effort');
+    assert.equal(await guide.getAttribute('target'), '_blank');
+    assert.equal(await guide.getAttribute('rel'), 'noopener noreferrer');
+    await page.click('#close');
+    assert.ok(await page.locator('#briefDetails:focus').count());
+    await page.press('#briefType-exploration', 'Enter');
+    assert.equal(await page.inputValue('#cls'), 'exploration');
+    assert.equal(await page.inputValue('#taskOrder'), 'tokens');
+    assert.equal(await page.inputValue('#period'), '2026-02');
+    assert.equal(await page.locator('#explorerRows .inspect').count(), 2);
+    assert.equal(await page.locator('#explorerRows .inspect').first().getAttribute('data-task'), '13');
+    await page.click('#back');
+    assert.ok(await page.locator('#briefType-exploration:focus').count());
+    await page.press('#briefUsage .task-link', 'Enter');
+    assert.match(await text('#detailTitle'), /Task 13/);
+    await page.click('#close');
+    await page.click('#briefEstimate');
+    assert.match(await text('#detailTitle'), /Task 16/);
+    assert.ok(await page.isVisible('#comparePanel'));
+    assert.match(await text('#scenarioResults'), /\$97\.72 less/);
+    await page.selectOption('#decision','dismiss');
+    await page.click('#decisionForm [type=submit]');
+    await page.click('#close');
+    assert.match(await text('#briefAction'), /Task 13 .*\$26\.60/s);
+    assert.equal(await page.getAttribute('#briefDetails','data-task'), '13');
+    assert.equal(await page.getAttribute('#briefEstimate','data-task'), '13');
+    await page.click('#reviewPending');
+    assert.equal(await page.locator('#rows .inspect').first().getAttribute('data-task'), '13');
+    await page.click('#back');
+    await page.selectOption('#reportMode','task');
+    assert.match(await text('#briefTrend'), /Tokens per active task fell 56%, from 4\.15M to 1\.81M/);
+    for(const mode of ['bedrock','api']){
+      await page.selectOption('#reportMode',mode);
+      assert.match(await text('#briefTrend'), /Estimated cost fell 44%.*Total tokens rose 13%/);
+    }
+    assert.match(await text('#briefUsage'), /Highest cost .*Task 16 .*63%/);
+    await page.click('#briefType-exploration');
+    assert.equal(await page.inputValue('#taskOrder'), 'cost');
+    assert.equal(await page.inputValue('#cls'), 'exploration');
+    await page.click('#back');
+    await page.click('#previewRows .project-name');
+    assert.equal(await text('#briefName'), 'Local summary');
+    assert.doesNotMatch(await text('#briefBody'), /Most tokens went to/);
+    assert.equal(await page.locator('#briefUsage .brief-type').count(), 0);
+    await page.click('#allProjects');
+    assert.equal(await text('#briefName'), 'AI summary');
+    await page.selectOption('#period','2026-01');
+    assert.match(await text('#briefTrend'), /No comparable/);
+    assert.doesNotMatch(await text('#briefBody'), /Most tokens went to/);
+    assert.equal(await page.locator('#briefUsage .brief-type').count(), 0);
+    await page.selectOption('#period','all');
+    assert.equal(await text('#briefName'), 'Local summary');
+    assert.match(await text('#briefTrend'), /Feb vs Jan 2026.*cost fell 44%/);
+    await page.evaluate(() => {
+      document.querySelector('#start').value = '2026-02-09';
+      document.querySelector('#end').value = '2026-02-15';
+      document.querySelector('#end').dispatchEvent(new Event('change'));
+    });
+    assert.match(await text('#briefTrend'), /2026-02-09 to 2026-02-15 vs 2026-02-02 to 2026-02-08 UTC/);
+    await page.selectOption('#period','2026-02');
+    await page.evaluate(() => {
+      const r = monthlyReviews['2026-02'];
+      r.previous.totals.unpriced = 1;
+      redraw();
+    });
+    assert.match(await text('#briefTrend'), /Incomplete pricing.*tokens rose 13%/);
+    assert.doesNotMatch(await text('#briefTrend'), /44%/);
+    await page.evaluate(() => {
+      const r = monthlyReviews['2026-02'];
+      r.previous.coverage = 'partial';
+      redraw();
+    });
+    assert.match(await text('#briefTrend'), /scan covers only part/);
+    assert.doesNotMatch(await text('#briefTrend'), /%/);
+    await page.evaluate(() => {
+      const r = monthlyReviews['2026-02'];
+      r.previous.coverage = 'observed';
+      for (const key of Object.keys(r.previous.totals)) r.previous.totals[key] = 0;
+      redraw();
+    });
+    assert.match(await text('#briefTrend'), /No prior cost.*No prior token/);
+    assert.doesNotMatch(await text('#briefTrend'), /%|NaN|Infinity/);
+    await openSection(page,'#settingsTab');
+    await page.click('#briefOptions summary');
+    assert.match(await text('#briefPreviewCommand'), /--summary-period 2026-02 --expect-summary [0-9a-f]{64} --preview-summary/);
+    assert.match(await text('#briefCommand'), /--ai-summary claude-cli$/);
+    await page.selectOption('#briefProvider','bedrock');
+    assert.match(await text('#briefCommand'), /--ai-summary bedrock --summary-model MODEL_ID$/);
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
 }
 
 async function checkSavedNarrative(browser) {
@@ -1535,6 +1673,7 @@ async function main() {
     try {
       await checkAppearance(browser, file);
       if (browser.browserType().name() === 'chromium') await require('./dashboard-accessibility.cjs')(browser, file);
+      await checkOverviewSummary(browser);
       await checkSavedNarrative(browser);
       await checkProjectSelection(browser);
       await checkUnpricedSummary(browser);

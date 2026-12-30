@@ -227,6 +227,71 @@ Use **Efficiency → Diagnostics** to inspect the selected UTC dates across ever
 
 The new diagnostic columns and timestamps require a fresh scan. Older reports with call ownership still support task exploration and cost breakdowns. Reports without thread references cannot jump to context history.
 
+## Overview summary
+
+Expand **Local summary** on Overview to see the trend, the leading project and task,
+and the largest pending saving for your selection. The local summary works offline.
+AI generation is off by default.
+
+To add a short description of which types of work used the most tokens, use **Settings → Optional AI summary**
+or the commands below from a current source checkout. The settings page prepares commands
+for your terminal. They check the rates and the summary input against the open report.
+Check the [aggregate payload and provider route](network.md#what-leaves-the-machine-during-an-overview-summary)
+before sending. Provider usage can count toward a plan or incur charges.
+
+First, preview the data locally. This reads the saved scan without running a classifier.
+
+```sh
+python3 -m ccmonitor dashboard --no-config --from out/local --preview-summary
+```
+
+Choose **one** provider. Claude CLI uses the installed `claude` command, its current
+credentials and the `haiku` model alias unless you pass `--summary-model`.
+
+```sh
+python3 -m ccmonitor dashboard --no-config --from out/local \
+  --ai-summary claude-cli --output out/local/overview.html
+```
+
+For direct Bedrock, install `python -m pip install '.[bedrock]'`, configure AWS access
+and set `MODEL_ID` to an approved model that supports structured JSON output.
+You can add `--aws-region REGION`.
+
+```sh
+python3 -m ccmonitor dashboard --no-config --from out/local \
+  --ai-summary bedrock --summary-model "$MODEL_ID" --output out/local/overview.html
+```
+
+Open `out/local/overview.html`. To generate a summary during a new scan instead, add the
+same provider flags to `report`. Classification is a separate choice. Use `--no-config`
+and `--classifier heuristic` to keep task classification local.
+
+- **Dates.** By default, usage covers all dates in the scan. The trend compares the most
+  recent active calendar month with the preceding month using the UTC windows described
+  below. Add `--summary-period 2026-02` to both preview and generation for one month.
+  A missing or clipped comparison produces a local note.
+- **Filters.** The AI text applies to all projects in that saved scan for the requested
+  period. Changing the scope shows fresh local figures. Returning restores the AI text.
+  To summarize a single project, scan it with `report --project` into a separate directory.
+- **Usage.** Select the leading project to focus on it. The summary uses tokens in
+  Subscription and Per task modes and estimated cost in API cost and Bedrock cost modes when prices
+  are complete. It omits the project name for ties, incomplete attribution or a single
+  project. Task types in the AI description link to matching tasks for the same dates.
+  Their percentages always show shares of tokens.
+- **Recommendation.** Overview shows the first task in **Recommendations → Pending savings**
+  when sorted by **Highest savings**. Ranges rank by their lower estimate. The project
+  name identifies where the task ran. The trial and savings estimate apply to that task
+  alone at the report's rates. They cannot predict your subscription bill.
+  Select the task to see the recorded settings, proposed trial and reasons for the flag.
+  The task details also link to [Claude Code's model and effort guide](https://code.claude.com/docs/en/best-practices#change-the-model-and-effort).
+  **Compare** opens the trial in **Compare & review**. For multiple possible settings
+  or partial pricing, **View estimate** opens the breakdown. Saving a decision or
+  changing the confidence threshold updates the recommendation locally.
+- **Reuse.** Repeat the same command to reuse the latest successful summary in
+  `overview-summary.json`. Changes to the aggregate input, provider, requested model,
+  region, instructions or response schema invalidate the match. Omit `--ai-summary`
+  to build a local-only Overview. Provider failures fall back to the local summary.
+
 ## Monthly review
 
 With a project filter active, the local monthly explanation and comparisons cover the selected projects together. Choose **Show all projects** to see saved Bedrock commentary and commands for the full report.
@@ -241,7 +306,7 @@ Inspect the exact monthly aggregates locally before requesting a narrative. The 
 python3 -m ccmonitor dashboard --no-config --from out/demo --preview-month 2026-02
 ```
 
-The monthly explanation uses local aggregates, including the largest task-type change when coverage permits. It works offline even when the report has no saved model commentary. Generating new model commentary currently uses direct Bedrock even when classification uses the Claude CLI. To add commentary to the HTML, install the optional Bedrock dependency with `python -m pip install '.[bedrock]'`, configure authorized AWS access, and set `MODEL_ID` to an approved model ID or inference profile. Run the command for the month you want to explain. You can pass `--aws-region REGION` explicitly.
+The monthly explanation uses local aggregates, including the largest task-type change when coverage permits. It works offline even when the report has no saved model commentary. The separate Monthly review commentary uses direct Bedrock. To add commentary to the HTML, install the optional Bedrock dependency with `python -m pip install '.[bedrock]'`, configure authorized AWS access, and set `MODEL_ID` to an approved model ID or inference profile. Run the command for the month you want to explain. You can pass `--aws-region REGION` explicitly.
 
 ```sh
 python3 -m ccmonitor dashboard --no-config --from out/demo --output out/demo/monthly-2026-02.html --summarize-month 2026-02 --summary-model "$MODEL_ID"
