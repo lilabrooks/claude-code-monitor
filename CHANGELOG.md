@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Expand **Local summary** on Overview to compare usage over time and find the largest
+  pending saving. The task and its project appear together. Open the task to see why
+  it was flagged or compare the proposed model and effort.
+- Optionally add an [AI summary](docs/configuration.md#overview-summary) with Claude CLI
+  or Amazon Bedrock. Preview the aggregate figures offline with `dashboard --preview-summary`.
+  Trends, savings estimates and recommendations are calculated locally.
+
 ## [0.2.1](https://github.com/lilabrooks/claude-code-monitor/releases/tag/v0.2.1) · 2026-12-29
 
 - When `ccmonitor report` finds no matching calls, it shows the active filters, explains

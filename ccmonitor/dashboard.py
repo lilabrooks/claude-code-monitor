@@ -13,7 +13,7 @@ from importlib.resources import files
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-from . import context_history, repositories
+from . import context_history, overview_summary, repositories
 from .analyze import BIG_RESULT_TOKENS, CHARS_PER_TOKEN, REBUILD_MIN_TOKENS
 from .classify import EFFORTS, POLICY, SIZES, TIERS, TIER_EXAMPLE, policy_for, tier_of
 from .config import add_config_options, load_config
@@ -327,7 +327,7 @@ def snapshot(report_dir, book, *, report=None, threads=None, inspection=None, in
 
 def render(report_dir, destination, book, *, report=None, summarize_month=None, model=None, region=None,
            include_requests=False, include_project_names=True, available_models=None, mode=None, price_origin=None,
-           expect_month=None):
+           expect_month=None, ai_summary=None, summary_period="all", expect_summary=None):
     if destination.suffix.lower() != ".html":
         raise ValueError("Choose an .html output file.")
     if report is None:
@@ -369,6 +369,14 @@ def render(report_dir, destination, book, *, report=None, summarize_month=None, 
     if summarize_month:
         _check_month(reviews, summarize_month, expect_month)
     inspection["reporting"]["monthDigests"] = {m: _digest(row) for m, row in reviews.items()}
+    if any(row["current"]["totals"]["calls"] for row in reviews.values()):
+        figures = overview_summary.evidence(data, summary_period)
+        inspection["reporting"]["summaryDigest"] = _digest(figures)
+        if ai_summary:
+            _check_summary(figures, expect_summary)
+            inspection["overviewSummary"] = overview_summary.generate(report_dir, figures, ai_summary, model, region)
+    elif ai_summary:
+        raise ValueError("Choose a report with recorded calls for the AI summary.")
     add_narratives(reviews, report_dir, summarize_month, model, region)
     assets = files("ccmonitor").joinpath("assets")
     template = assets.joinpath("dashboard.html").read_text(encoding="utf-8")
@@ -432,6 +440,35 @@ def add_render_options(parser):
                         help="limit interactive comparisons to this model ID (repeatable, default: all priced models)")
     parser.add_argument("--mode", choices=("api", "subscription", "bedrock", "task"),
                         help="initial reporting mode for Overview and Trends")
+    parser.add_argument("--ai-summary", choices=("claude-cli", "bedrock"),
+                        help="opt in to an Overview summary from aggregate usage statistics")
+    parser.add_argument("--summary-model", metavar="MODEL_ID",
+                        help="summary model (Claude CLI default: haiku, required for Bedrock)")
+    parser.add_argument("--summary-period", metavar="YYYY-MM",
+                        help="limit the Overview summary to one month (default: all dates)")
+
+
+def check_summary_options(parser, args):
+    monthly = getattr(args, "summarize_month", None)
+    preview = getattr(args, "preview_summary", False)
+    if args.ai_summary and (monthly or getattr(args, "preview_month", None) or preview
+                            or getattr(args, "aggregate_only", False) or getattr(args, "dry_run", False)):
+        parser.error("--ai-summary requires a dashboard build without previews, monthly commentary or dry runs")
+    if args.summary_model is not None and not args.summary_model.strip():
+        parser.error("Provide a nonempty --summary-model")
+    if (monthly or args.ai_summary == "bedrock") and not args.summary_model:
+        parser.error("Bedrock summaries require --summary-model")
+    if args.summary_model and not (monthly or args.ai_summary):
+        parser.error("--summary-model requires --ai-summary or --summarize-month")
+    if args.summary_period is not None and not re.fullmatch(r"[0-9]{4}-(?:0[1-9]|1[0-2])", args.summary_period):
+        parser.error("--summary-period requires a month in YYYY-MM format")
+    if (args.summary_period is not None or getattr(args, "expect_summary", None)) and not (args.ai_summary or preview):
+        parser.error("--summary-period and --expect-summary require --ai-summary or --preview-summary")
+
+
+def _check_summary(figures, expected):
+    if expected is not None and _digest(figures) != expected:
+        raise ValueError("Summary figures differ from the dashboard. Check the report and preview again.")
 
 
 def build_dashboard(args, report_dir, destination, prices, report):
@@ -442,7 +479,9 @@ def build_dashboard(args, report_dir, destination, prices, report):
         render(report_dir, destination, prices, report=report, summarize_month=getattr(args, "summarize_month", None),
                model=getattr(args, "summary_model", None), region=args.aws_region, mode=args.mode,
                include_requests=args.include_requests, include_project_names=names is True, price_origin=args.price_origin,
-               available_models=args.available_model, expect_month=getattr(args, "expect_month", None))
+               available_models=args.available_model, expect_month=getattr(args, "expect_month", None),
+               ai_summary=args.ai_summary, summary_period=args.summary_period or "all",
+               expect_summary=getattr(args, "expect_summary", None))
     except (OSError, ValueError, KeyError, RuntimeError) as error:
         print(f"Dashboard: {error}", file=sys.stderr)
         return 1
@@ -472,19 +511,20 @@ def dashboard_main(argv):
     parser.add_argument("--pricing", type=Path, help="override the saved report rates with a local USD price table")
     parser.add_argument("--expect-pricing", metavar="SHA256", help="require the same rates as the displayed dashboard")
     parser.add_argument("--expect-month", metavar="SHA256", help="verify monthly figures before preview or commentary")
+    parser.add_argument("--expect-summary", metavar="SHA256", help="require the same Overview figures as the preview")
     add_render_options(parser)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--summarize-month", metavar="YYYY-MM",
                       help="generate or reuse a Bedrock narrative for this month")
     mode.add_argument("--preview-month", metavar="YYYY-MM",
                       help="print the monthly aggregate input locally and exit")
-    parser.add_argument("--summary-model", metavar="MODEL_ID", help="approved Bedrock model for the narrative")
+    mode.add_argument("--preview-summary", action="store_true",
+                      help="print the Overview summary input locally without making any requests")
     parser.add_argument("--aws-region", help="AWS region for the optional summary")
     args = parser.parse_args(argv)
-    if bool(args.summarize_month) != bool(args.summary_model):
-        parser.error("--summarize-month and --summary-model must be used together")
-    if args.aws_region and not args.summarize_month:
-        parser.error("--aws-region requires --summarize-month")
+    check_summary_options(parser, args)
+    if args.aws_region and not (args.summarize_month or args.ai_summary == "bedrock"):
+        parser.error("--aws-region requires --summarize-month or --ai-summary bedrock")
     if args.expect_month and not (args.summarize_month or args.preview_month):
         parser.error("--expect-month requires --preview-month or --summarize-month")
     destination = args.output or args.report_dir / "dashboard.html"
@@ -504,8 +544,14 @@ def dashboard_main(argv):
             if not args.pricing and not args.expect_pricing:
                 raise ValueError("Rates differ from this scan. Pass --pricing explicitly to restore or change them.")
             print("Dashboard: rates differ from this scan. Estimates have been recalculated.", file=sys.stderr)
-        if args.preview_month:
-            reviews = monthly_reviews(snapshot(args.report_dir, prices, report=report), report)
+        if args.preview_month or args.preview_summary:
+            data = snapshot(args.report_dir, prices, report=report)
+            if args.preview_summary:
+                figures = overview_summary.evidence(data, args.summary_period or "all")
+                _check_summary(figures, args.expect_summary)
+                print(json.dumps(figures, sort_keys=True, indent=2))
+                return 0
+            reviews = monthly_reviews(data, report)
             _check_month(reviews, args.preview_month, args.expect_month)
             print(json.dumps(reviews[args.preview_month], sort_keys=True, indent=2))
             return 0

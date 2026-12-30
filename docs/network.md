@@ -1,14 +1,16 @@
 # Network traffic and data handling
 
-With the default heuristic classifier and local files, a scan makes **zero outbound requests**. Every mode runs as a command and exits. The monitor opens no listening port and accepts no inbound connections. Model replies, when requested, arrive on connections initiated by the CLI or its configured provider client.
+With the default heuristic classifier, local files and no AI summary request, a scan makes **zero outbound requests**. Every mode runs as a command and exits. The monitor opens no listening port and accepts no inbound connections. Model replies, when requested, arrive on connections initiated by the CLI or its configured provider client.
 
 | Operation | Network activity |
 |---|---|
 | Scan transcripts, count tokens, estimate costs | Reads files under `~/.claude/projects` or `--projects-dir` and a local price table. No price lookup, billing API, telemetry, or update check. |
-| Run `report` | Uses the scan's configured classifier and builds the dashboard. Only `--open` launches a browser with the local file URL. |
+| Run `report` | Uses the scan's configured classifier and builds the dashboard. An explicit `--ai-summary` can initiate a separate request. Only `--open` launches a browser with the local file URL. |
 | Run `today`, `top`, `compare` or `report --aggregate-only` | Reads local transcripts and skips model classification even if configured. The quick summaries use a local price table. The aggregate export skips pricing. |
 | Generate or open the dashboard locally | Writes one HTML file with its data, styles, and JavaScript embedded. Opening it from disk, filtering, and inspecting tasks or per-call context history require no server or external assets. |
 | Compare models, save a review or record an outcome | Computes prices locally and saves choices in browser storage. You can export or import a local JSON backup. No provider receives the reviews. |
+| Read the Overview summary or run `dashboard --preview-summary` | Uses local data. Changing periods, filtering projects and opening a task work offline. |
+| Run `report` or `dashboard` with `--ai-summary claude-cli` or `--ai-summary bedrock` | On a cache miss, sends aggregate usage statistics, fixed instructions and an output schema to the requested provider. |
 | Read Monthly review or run `dashboard --preview-month YYYY-MM` | Computes monthly aggregates and a plain-language explanation locally. Opening the button never contacts a provider. |
 | Generate a narrative with `dashboard --summarize-month YYYY-MM --summary-model MODEL_ID` | On a cache miss the CLI sends the selected and previous periods’ aggregates and fixed review instructions directly to Bedrock. |
 | Preview model classification with `--dry-run` | Reads local transcripts and any matching cache. Prints estimated request and token counts without starting Claude or connecting to AWS. |
@@ -29,6 +31,24 @@ Each model request includes the classification instructions, answer schema, and 
 | `omitted` | Names of context fields withheld by the monitor: outside `--project`, from another directory, because resumed copies disagree about the prompt text, or beyond a context bound (project change, compaction, interrupt, broken or disputed parent link). |
 
 The payload has no separate fields for project paths, session IDs, raw tool results, images, or token counts. **Anything quoted in the excerpts can leave the machine**, including pasted code, secrets, paths, or tool output. The monitor does not redact secrets. `--project` tests each excerpt's source directory. Date filters select usage by call time, so an eligible earlier request or reply can still supply context for an in-window task. [Payload construction](../ccmonitor/llm_classify.py) · [Task and context selection](../ccmonitor/classify.py)
+
+## What leaves the machine during an Overview summary
+
+The optional [Overview summary](configuration.md#overview-summary) sends only the previewed
+report fields plus fixed instructions and a response schema. The fields include the selected
+period (`all` or one month), call and active task counts, total tokens, and percentages
+by cache use and task type. These can reveal the timing, volume and mix of work.
+Comparisons and recommendations are computed locally. The monitor excludes request text,
+file and project names, IDs, individual calls, model histories, review decisions, prices
+and dollar estimates.
+
+Claude CLI and Bedrock use the routes described below. The summary provider is independent
+of the classifier. A failure keeps the analysis local without trying a second provider.
+The report folder stores the latest successful response and its fingerprint in
+`overview-summary.json`. The generated HTML includes the selected provider, requested model
+and saved text. Keep both files private. The dashboard builds task links locally.
+The guide in flagged task details opens a fixed Claude Code documentation link in a new tab.
+Loading or filtering the dashboard makes no request to the documentation site.
 
 ## What leaves the machine during a monthly summary
 

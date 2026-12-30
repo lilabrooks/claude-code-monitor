@@ -82,13 +82,14 @@ if(reporting.limitedModels)el('comparisonModels').value=reviewSettings.models.ma
 function shellArgument(s){return "'"+s.replaceAll("'","'\\''")+"'"}
 function dashboardCommand(action,month){
  const configure=action==='configure';
+ const brief=action==='brief'||action==='briefPreview';
  const dir=el('reportDir').value.trim()||'REPORT_DIR';
  const pricing=el('ratePath').value.trim();
  const models=configure?el('comparisonModels').value.split('\n').map(s=>s.trim()).filter(Boolean):
   reporting.limitedModels?reviewSettings.models.map(m=>m.id):[];
  const options=['python3 -m ccmonitor dashboard --no-config','--from '+shellArgument(dir)];
- if(action!=='preview'){
-  const name=configure?'configured.html':'monthly-'+month+'.html';
+ if(action!=='preview'&&action!=='briefPreview'){
+  const name=configure?'configured.html':brief?'overview.html':'monthly-'+month+'.html';
   options.push('--output '+shellArgument(dir.replace(/\/+$/,'')+'/'+name),'--mode '+el('reportMode').value);
   for(const m of new Set(models))options.push('--available-model='+shellArgument(m));
   if(configure?el('embedRequests').checked:inspection.requests)options.push('--include-requests');
@@ -100,7 +101,14 @@ function dashboardCommand(action,month){
   if(reporting.needsPricing)options.push('--pricing '+shellArgument(pricing||'PRICE_FILE'));
   options.push('--expect-pricing '+reporting.ratesDigest);
  }
- if(!configure)options.push('--expect-month '+reporting.monthDigests[month]);
+ if(brief){
+  const period=inspection.overviewSummary?.period;
+  if(period&&period!=='all')options.push('--summary-period '+period);
+  options.push('--expect-summary '+reporting.summaryDigest);
+  if(action==='briefPreview')options.push('--preview-summary');
+  else if(el('briefProvider').value==='bedrock')options.push('--ai-summary bedrock --summary-model MODEL_ID');
+  else options.push('--ai-summary claude-cli');
+ }else if(!configure)options.push('--expect-month '+reporting.monthDigests[month]);
  if(action==='preview')options.push('--preview-month '+month);
  if(action==='summary')options.push('--summarize-month '+month+' --summary-model MODEL_ID');
  return options.join(' ');
@@ -108,8 +116,20 @@ function dashboardCommand(action,month){
 function rebuildCommand(){
  el('buildCommand').textContent=dashboardCommand('configure');
  el('copyStatus').textContent='';
+ if(reporting.summaryDigest){
+  el('briefRoute').textContent=el('briefProvider').value==='bedrock'?
+   'Use an approved Bedrock model ID and configured AWS credentials. This requires the optional Bedrock package.':
+   'Uses Haiku with the installed Claude CLI and its configured account or API credentials.';
+  el('briefPreviewCommand').textContent=dashboardCommand('briefPreview');
+  el('briefCommand').textContent=dashboardCommand('brief');
+ }
 }
-for(const id of ['reportDir','ratePath','comparisonModels','embedRequests','embedNames','reportMode']){
+el('briefOptions').hidden=!reporting.summaryDigest;
+const summaryPeriod=inspection.overviewSummary?.period;
+el('briefScope').textContent='Covers all projects in the saved scan for '+
+ (summaryPeriod&&summaryPeriod!=='all'?longMonth(summaryPeriod):'all dates')+'. Browser filters stay local.';
+if(inspection.overviewSummary?.provider==='bedrock')el('briefProvider').value='bedrock';
+for(const id of ['reportDir','ratePath','comparisonModels','embedRequests','embedNames','reportMode','briefProvider']){
  el(id).addEventListener('input',rebuildCommand);
 }
 rebuildCommand();

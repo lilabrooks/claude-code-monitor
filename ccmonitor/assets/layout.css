@@ -148,6 +148,39 @@ body:has(#projectMenu[open]) #projectList .selection-actions{visibility:hidden}
 .headline.wide-value strong{font-size:clamp(22px,2.5vw,30px)}
 #summary .headline small,.hero-action p{color:var(--muted);font-size:13px}
 #summary .headline small{text-wrap:balance}
+#overviewBrief{border-top:1px solid var(--border);padding-inline:clamp(14px,2.6vw,24px)}
+.brief-heading{display:flex;align-items:center;position:relative}
+#toggleBrief{display:flex;align-items:center;gap:8px;font-weight:650;font-size:14px;background:transparent;border:0;padding:0;min-height:44px}
+#toggleBrief svg{width:17px;height:17px;stroke:var(--accent);stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;fill:none}
+#toggleBrief:before{content:"";position:absolute;inset:0}
+#toggleBrief:after{content:"";position:absolute;right:4px;width:7px;height:7px;border:solid var(--muted);border-width:0 2px 2px 0;transform:rotate(45deg)}
+#toggleBrief[aria-expanded=true]:after{transform:rotate(225deg)}
+#toggleBrief:hover{color:var(--accent)}
+#briefHelp{position:relative}
+#briefBody dl{display:grid;gap:6px;margin:0 0 14px;font-size:14px;line-height:1.5}
+#briefBody dl>div{display:grid;grid-template-columns:122px minmax(0,1fr)}
+#briefBody dt{color:var(--muted);font-weight:600;font-size:13px;padding-top:1px}
+#briefBody dd{margin:0;overflow-wrap:anywhere;text-wrap:pretty}
+#briefBody :is(.brief-project,.brief-type){display:inline;background:none;border:0;padding:0;min-height:0;font:inherit;font-weight:600;color:var(--accent);overflow-wrap:anywhere;vertical-align:baseline}
+#briefAction .brief-source{display:inline-block;max-width:100%;vertical-align:top}
+#briefBody :is(.brief-project,.brief-type):is(:hover,:focus-visible){text-decoration:underline}
+#briefBody .task-link{font:inherit;font-weight:600;padding:0;line-height:inherit;vertical-align:baseline;min-height:24px}
+#briefBody .saving{color:var(--positive);font-weight:650}
+#briefBody .brief-linked{display:grid;grid-template-columns:minmax(0,1fr) fit-content(38%);gap:0 14px;align-items:baseline}
+#briefBody .brief-linked .task-link{font-size:13px}
+#briefBody #briefDetails{display:inline;min-height:0;font-size:inherit}
+#overviewResults:has(#toggleBrief[aria-expanded=true]) #topUsageTask{display:none}
+@media(max-width:900px){
+ #briefBody .brief-linked{display:block}
+ #briefBody .brief-linked .task-link{display:block}
+}
+@media(max-width:650px){
+ #briefBody dl>div{display:block}
+ #briefBody :is(dt,dd),#briefBody .brief-linked{display:inline}
+ #briefBody dt{margin-right:9px}
+ #briefBody dl{gap:6px;margin-bottom:8px;line-height:1.4}
+ #briefBody .task-link{min-height:30px}
+}
 .hero-action,.preview-footer{display:flex;justify-content:space-between;align-items:center;gap:9px 18px;border-top:1px solid var(--border)}
 .hero-action{padding:10px clamp(14px,2.6vw,24px)}
 .hero-action p{max-width:74ch;text-wrap:pretty}
@@ -277,14 +310,15 @@ summary{cursor:pointer}
  .report-settings{margin-bottom:14px}
  #project{font-size:19px}
  #titlebar #pageTitle{font-size:14px}
- #metrics{padding-block:15px}
+ #metrics{padding-block:12px}
+ .hero{margin-bottom:12px}
  #reviewPending{min-height:40px}
  .report-settings select{width:100%;min-width:0;font-size:14px;padding-inline:5px}
  .report-settings .field-caption label{width:auto}
  .report-settings :is(.field-caption label,#reportPeriod){font-size:12px}
  .project-filter{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between}
  #scopeDates{font-size:12px}
- .hero-action{align-items:center;flex-wrap:wrap;padding-block:12px}
+ .hero-action{align-items:center;flex-wrap:wrap;padding-block:8px}
  .headline{padding-inline:12px}
  .hero-action p{max-width:none}
  .headline strong{font-size:clamp(23px,6.4vw,30px)}
@@ -363,6 +397,7 @@ summary{cursor:pointer}
 #detailBody .compare-detail{margin:12px 0}
 #detailBody .compare-detail>div{background:var(--soft);padding:12px;border-radius:8px;min-width:0}
 #detailBody .compare-detail h3{margin-top:0}
+#detailBody .trial-guide{font-size:13px;color:var(--accent);text-underline-offset:2px}
 #detail .worker-detail>div:nth-child(2) b{color:var(--muted)}
 #decisionScope{color:var(--ink);font-weight:600;overflow-wrap:anywhere}
 #detailBody .fold{margin-bottom:0}

@@ -269,13 +269,15 @@ class ClaudeCLIBackend:
     name = "claude-cli"
 
     def __init__(self, model: str = "haiku", effort: str = "low", bare: bool = False,
-                 claude_bin: str | None = None, timeout: int = 600, runner=subprocess.run):
+                 claude_bin: str | None = None, timeout: int = 600, runner=subprocess.run,
+                 *, system: str = SYSTEM, schema: dict = SCHEMA):
         self.model, self.effort, self.bare, self.timeout, self.runner = model, effort, bare, timeout, runner
+        self.system, self.schema = system, schema
         self.bin = claude_bin or shutil.which("claude") or "claude"
 
     def command(self) -> list[str]:
         cmd = [self.bin, "-p", "--model", self.model, "--output-format", "json",
-               "--json-schema", json.dumps(SCHEMA), "--system-prompt", SYSTEM,
+               "--json-schema", json.dumps(self.schema), "--system-prompt", self.system,
                "--tools", "", "--strict-mcp-config", "--no-session-persistence"]
         if self.effort:
             cmd += ["--effort", self.effort]

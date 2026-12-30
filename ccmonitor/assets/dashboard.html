@@ -328,7 +328,7 @@ try{
 #settings textarea{resize:vertical;font-family:inherit;font-size:14px}
 #settings .check{display:flex;gap:10px;align-items:center}
 #settings input[type=checkbox]{accent-color:var(--action);min-height:18px;width:18px;flex:none;margin:0}
-#settings #rebuildOptions code{display:block;padding:12px;margin:12px 0 4px;background:var(--soft);border:1px solid var(--border);border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
+#settings :is(#rebuildOptions,#briefOptions) code{display:block;padding:12px;margin:12px 0 4px;background:var(--soft);border:1px solid var(--border);border-radius:6px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px}
 #settings .limit-form{gap:8px;margin-top:0}
 #settings #policyTable{margin-top:12px}
 #policyTable :is(th,td){white-space:normal;padding:6px;font-size:13px}
@@ -462,6 +462,22 @@ __LAYOUT_CSS__
 <div class="hero">
   <div id="metrics" aria-live="polite"></div>
   <div id="overviewPricing" role="status"></div>
+  <section id="overviewBrief" aria-labelledby="briefName">
+    <div class="brief-heading">
+      <button type="button" id="toggleBrief" aria-expanded="false" aria-controls="briefBody">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 16h16M4 12l4-5 4 3 5-7m-4 0h4v4"/></svg>
+        <span id="briefName">Local summary</span>
+      </button>
+      <span id="briefHelp"></span>
+    </div>
+    <div id="briefBody" hidden>
+      <dl>
+        <div><dt>Trend</dt><dd id="briefTrend"></dd></div>
+        <div><dt>Usage</dt><dd id="briefUsage"></dd></div>
+        <div><dt id="briefActionLabel">Recommendation</dt><dd id="briefAction"></dd></div>
+      </dl>
+    </div>
+  </section>
   <div class="hero-action"><p id="estimateBasis"></p><button id="reviewPending"></button></div>
 </div>
 <button type="button" class="task-link" id="overviewAlert" hidden></button>
@@ -582,6 +598,23 @@ __LAYOUT_CSS__
       <label>Appearance<select id="appearance"><option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option></select></label>
       <label>Default review queue<select id="queueDefault"></select></label>
       <p id="preferenceStatus" role="status"></p>
+      <details id="briefOptions" class="fold">
+        <summary>Optional AI summary</summary>
+        <p id="briefScope"></p>
+        <p>AI describes the task types that used the most tokens. Trends and recommendations come from your local report.
+          Preview the period, counts and token shares before sending. Requests, projects, prices and review decisions stay local.
+          Your provider may charge for generation.</p>
+        <label>Summary provider<select id="briefProvider">
+          <option value="claude-cli">Claude CLI</option><option value="bedrock">Amazon Bedrock</option>
+        </select></label>
+        <p id="briefRoute"></p>
+        <h3>1. Preview the figures locally</h3>
+        <code id="briefPreviewCommand" tabindex="0"></code>
+        <h3>2. Generate the summary</h3>
+        <code id="briefCommand" tabindex="0"></code>
+        <p>Replace REPORT_DIR and any other placeholders. Run in a POSIX terminal, then open overview.html in the report folder.
+          Only the generation command contacts the selected provider.</p>
+      </details>
   <details class="thresholds"><summary>Local spending alerts</summary>
     <form class="limit-form" id="limitForm">
       <label>Daily USD<input type="number" id="dayLimit" step="any" min="0" placeholder="Off"></label>
@@ -1177,9 +1210,12 @@ function compareSavings(a,b,order){
  if(!Number.isFinite(x)||!Number.isFinite(y))return Number.isFinite(y)-Number.isFinite(x);
  return order==='saveDesc'?y-x:x-y;
 }
+function compareQueue(a,b,order){
+ return (order==='tokens'?0:compareSavings(a,b,order))||excl(b.sum)-excl(a.sum)||a.task.n-b.task.n;
+}
 function sortQueue(){
  const order=el('queueSort').value;
- queue.sort((a,b)=>(order==='tokens'?0:compareSavings(a,b,order))||excl(b.sum)-excl(a.sum)||a.task.n-b.task.n);
+ queue.sort((a,b)=>compareQueue(a,b,order));
 }
 function usd(n){
  if(!Number.isFinite(n)) return 'Unavailable';
@@ -1533,7 +1569,8 @@ function renderSummary(usage,money,monthly,timeline,count){
  const active=[...monthly].filter(([,v])=>v[0]);
  const {cost}=money;
  el('overviewPricing').innerHTML=pricingDisclosure(money,true);
- renderOverview(usage,money,count);
+ const latest=active.at(-1)?.[0];
+ renderOverview(usage,money,count,latest);
  renderFindings(usage,cost);
  const tokenView=usageMode();
  const trendValue=(m,v)=>tokenView?total(v):timeline.get(m).money.cost;
@@ -1547,7 +1584,6 @@ function renderSummary(usage,money,monthly,timeline,count){
   const detail=tokenView?quantity(tokens[0],'call')+' · '+exact(tokens[4])+' cache reads':compact(total(tokens))+' tokens · '+(hi<0?amountRange(-hi,-lo,usd)+' potential increase':amountRange(lo,hi,usd)+' potential')+(partial?' · Incomplete pricing':'');
   return '<div class="trend-row"><div class="trend-name"><b>'+activityMonth(m)+'</b><strong>'+(tokenView?compact(value)+' tokens':usd(actual))+'</strong></div><div class="bar" aria-hidden="true"><i style="width:'+width+'%"></i></div><small>'+detail+coverage+through+'</small></div>';
  }).join('')||'<p class="sub">No recorded calls in this period.</p>';
- const latest=active.at(-1)?.[0];
  el('driver').textContent=latest?overviewChange(latest):'';
  el('driver').hidden=!latest;
  el('openMonthlySummary').hidden=!monthlyReviews[latest];
@@ -1652,5 +1688,8 @@ setProjects([]);
 // Selection changes rebuild callsByTask, but a decision applies to the original task.
 const fullTaskCalls=new Map(callsByTask);
 clearFilterFields();
+if(inspection.overviewSummary && recordedMonths.includes(inspection.overviewSummary.period)){
+ applyPeriod(inspection.overviewSummary.period);
+}
 render();
 </script></body></html>

@@ -1,10 +1,10 @@
 # Claude Code Monitor
 
 [![Release v0.2.1](docs/images/release.svg)](https://github.com/lilabrooks/claude-code-monitor/releases/tag/v0.2.1)
-[![CI](https://github.com/lilabrooks/claude-code-monitor/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lilabrooks/claude-code-monitor/actions/workflows/ci.yml)
-[![CodeQL](https://github.com/lilabrooks/claude-code-monitor/actions/workflows/github-code-scanning/codeql/badge.svg?branch=main)](https://github.com/lilabrooks/claude-code-monitor/actions/workflows/github-code-scanning/codeql)
 [![Python 3.11 or newer](docs/images/python-version.svg)](pyproject.toml)
 [![MIT License](docs/images/license-mit.svg)](LICENSE)
+[![CI on main](https://github.com/lilabrooks/claude-code-monitor/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lilabrooks/claude-code-monitor/actions/workflows/ci.yml)
+[![CodeQL on main](https://github.com/lilabrooks/claude-code-monitor/actions/workflows/github-code-scanning/codeql/badge.svg?branch=main)](https://github.com/lilabrooks/claude-code-monitor/actions/workflows/github-code-scanning/codeql)
 
 **Understand where your Claude Code tokens go and where you could save.**
 
@@ -13,10 +13,11 @@ dashboard. Compare projects, trace a costly task to individual calls and estimat
 from switching models or lowering reasoning effort. The default scan and dashboard work
 offline without an account or API key.
 
-[Open the interactive demo](https://lilabrooks.github.io/claude-code-monitor/) · [Install the CLI](#install-the-cli) · [Use your own sessions](#use-your-own-sessions)
+[Open demo](https://lilabrooks.github.io/claude-code-monitor/) · [Install CLI](#install-the-cli) · [Scan your sessions](#use-your-own-sessions)
 
 ## What can I learn?
 
+- [What changed since last month, and which task should I review first?](#read-the-overview-summary)
 - [Which projects use the most tokens?](#compare-projects-and-days)
 - [Which tasks could cost less with a different model or effort level?](#investigate-a-task)
 - [Did a change save money while keeping the result acceptable?](docs/configuration.md#model-comparisons-and-personal-reviews)
@@ -32,7 +33,9 @@ The online demo uses [synthetic transcripts](examples/demo/projects/orchard/) fr
 Start with **All dates** and **API cost**. Choose **Review 6 tasks** and open the frost-alarm
 request to see how switching models could save **$155.66** at the same usage.
 
-![Orchard overview showing estimated cost, potential savings and six tasks to review](docs/images/demo-dashboard.png)
+The screenshot shows **Local summary** expanded in a dashboard built from source.
+
+![Orchard Overview shows $385.05 in potential savings across six tasks and links to the $155.66 estimate for Task 1](docs/images/demo-dashboard.png)
 
 The demo covers **44,232,069 tokens** across January and February 2026. The **$495.14**
 estimate includes cache reads and writes. The **$385.05** in potential savings assumes the
@@ -137,6 +140,38 @@ python3 -m ccmonitor compare --days 7
 - `compare` shows changes between the last seven UTC days, including today, and the preceding seven.
   To try it on the demo, append `--date 2026-02-20 --no-config --projects-dir examples/demo/projects`.
 
+### Read the Overview summary
+
+Use a [source checkout](#run-locally) for Overview summaries. The v0.2.1 wheel predates this feature.
+
+Expand **Local summary** below the totals.
+
+- **Trend** compares the latest active month with the previous month in **All dates**.
+- **Usage** points to the project and task with the most tokens or highest estimated cost.
+- **Recommendation** shows the largest pending saving. Select the task beside its project
+  name to see why it was flagged. **Compare** opens the proposed model and effort for
+  that task alone. Save a decision to move to the next task.
+
+**Optional AI summary** adds a sentence about the types of work that used the most
+tokens. Select a task type to explore matching tasks. The dashboard calculates trends
+and savings and chooses the recommendation locally.
+
+In this February example, **Task 13** used the most tokens. **Task 16** had the largest
+potential saving. The screenshot uses synthetic orchard data and a sample AI response.
+
+![Subscription summary in dark mode showing exploration at 49% of tokens and a $97.72 potential API saving for Task 16](docs/images/demo-ai-summary.png)
+
+Preview the exact figures for the [local demo](#run-locally) without contacting a provider.
+
+```sh
+python3 -m ccmonitor dashboard --no-config --from out/demo \
+  --summary-period 2026-02 --preview-summary
+```
+
+To generate commentary, choose Claude CLI or Amazon Bedrock in **Settings → Optional AI summary**.
+The page prepares [commands to run in your terminal](docs/configuration.md#overview-summary).
+Review [what the provider receives](docs/network.md#what-leaves-the-machine-during-an-overview-summary) first.
+
 ## Compare projects and days
 
 1. Choose a **Period**. In **Subscription**, Overview shows the three projects with the largest
@@ -182,7 +217,7 @@ Select the frost-alarm request. Of its **$179.23** estimated cost,
 **$159.02** came from cache writes across 72 calls. Pricing those calls at Sonnet 5.5 rates
 gives **$23.57**. A trial can tell you whether that model handles the task well.
 
-![Orchard task 1 compares Opus 4.1 with a Sonnet 5.5 trial at $23.57 and highlights cache writes](docs/images/demo-review-queue-detail.png)
+![Orchard Task 1 shows why it was flagged and compares Opus 4.1 at $179.23 with a Sonnet 5.5 trial at $23.57](docs/images/demo-review-queue-detail.png)
 
 - Open **Tasks → All tasks** to search by task number, ID or embedded request text.
   To search excerpts from unflagged tasks, rebuild the dashboard with `--include-requests`.
@@ -221,6 +256,8 @@ python3 -m ccmonitor dashboard \
   use `report --aggregate-only` with a separate output directory.
 - Decisions live in browser storage. [Export reviews](docs/configuration.md#saving-and-recovering-reviews)
   before moving the HTML, switching browsers or clearing browser data.
+- Optional Overview summaries send aggregate figures. Project names, requests and review
+  decisions stay local. Keep the cached response in `overview-summary.json` private.
 - Optional [Claude CLI and Bedrock classification](docs/configuration.md#choose-a-classifier)
   can send excerpts to a provider. Check [what leaves your machine](docs/network.md) and use
   `--dry-run` to estimate request and token counts before sending anything.

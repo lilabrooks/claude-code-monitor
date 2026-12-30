@@ -91,7 +91,7 @@ def _args(argv, command=""):
     ap.add_argument("--out", type=Path, default=Path("out"))
     ap.add_argument("--cost", action="store_true", help="include estimated USD using the local price table")
     if command == "report":
-        from .dashboard import add_render_options
+        from .dashboard import add_render_options, check_summary_options
         add_render_options(ap)
         output = ap.add_mutually_exclusive_group()
         output.add_argument("--open", action="store_true", help="open the resulting HTML in your browser")
@@ -110,6 +110,8 @@ def _args(argv, command=""):
     g.add_argument("--aws-region", help="bedrock backend; else AWS_REGION / profile")
     g.add_argument("--dry-run", action="store_true", help="show what the classifier would send; make no calls")
     args = ap.parse_args(argv)
+    if command == "report":
+        check_summary_options(ap, args)
     if args.aggregate_only and (args.dry_run or args.include_requests or args.include_project_names):
         ap.error("--aggregate-only cannot include private details or a classifier dry run")
     return args

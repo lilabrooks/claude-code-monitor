@@ -26,7 +26,224 @@ function showPendingSavings(caption,pending,reviewed,partial){
  };
  caption.prepend(status+(partial?' on matched calls':'')+' · ',link,document.createElement('br'));
 }
-function renderOverview(usage,money,count){
+
+// Only the original, unfiltered scope may use the saved model response.
+// Task links, ranking and money always come from the current local selection.
+function expandBrief(open){
+ el('toggleBrief').setAttribute('aria-expanded',String(open));
+ el('briefBody').hidden=!open;
+}
+expandBrief(Boolean(inspection.overviewSummary));
+el('toggleBrief').onclick=()=>expandBrief(el('briefBody').hidden);
+
+function briefChange(now,prior,plural=true){
+ if(now===prior)return plural?'were unchanged':'was unchanged';
+ const pct=Math.abs(100*(now-prior)/prior);
+ return (now>prior?'rose ':'fell ')+(pct<1?'<1':Math.round(pct))+'%';
+}
+function briefMonthMetrics(period){
+ const volume=t=>t.input+t.output+t.cache_read+t.cache_write_5m+t.cache_write_1h;
+ const tokens=volume(period.totals),unknown=period.types.unattributed;
+ return {tokens,cost:period.totals.unpriced?NaN:period.totals.cost,
+  perTask:average(tokens-(unknown?volume(unknown):0),period.totals.tasks)};
+}
+// Always bind the sign, denominator and dates to the current report, even for
+// a saved AI summary. A generated sentence cannot track a reporting mode change.
+function briefTrend(month){
+ const unavailable='No comparable earlier period in this scan.';
+ const clipped='The scan covers only part of this comparison.';
+ let now,prior,dates;
+ const period=el('period').value;
+ if(quickPeriods[period]||period==='custom'){
+  const span=comparisonWindow();
+  if(!span.covered)return span.dates+' · '+clipped;
+  if(!span.previous.length||!span.current.length)return span.dates+' · '+unavailable;
+  now=usageGroup(span.current);
+  prior=usageGroup(span.previous);
+  dates=span.dates;
+ }else{
+  const review=monthlyReviews[month];
+  if(!review)return unavailable;
+  const {current,previous,as_of}=review;
+  const crossYear=current.start.slice(0,4)!==previous.start.slice(0,4);
+  const label=p=>new Date(midnight(p.start)).toLocaleString('en',{month:'short',timeZone:'UTC'})+
+   (as_of?' 1–'+Number(p.end.slice(-2)):'')+(crossYear?' '+p.start.slice(0,4):'');
+  dates=label(current)+' vs '+label(previous)+
+   (!crossYear&&period==='all'?' '+month.slice(0,4):'')+(as_of?' (scan day incomplete)':'');
+  if(current.coverage==='partial'||previous.coverage==='partial')return dates+' · '+clipped;
+  if(current.coverage!=='observed'||previous.coverage!=='observed')return dates+' · '+unavailable;
+  now=briefMonthMetrics(current);
+  prior=briefMonthMetrics(previous);
+ }
+ const prefix=dates+' · ';
+ const averageKnown=prior.perTask>0&&Number.isFinite(now.perTask);
+ if(taskMode()){
+  if(!averageKnown)return prefix+'No comparable tokens per active task.';
+  return prefix+'Tokens per active task '+briefChange(now.perTask,prior.perTask)+
+   ', from '+compact(prior.perTask)+' to '+compact(now.perTask)+'.';
+ }
+ const tokens=prior.tokens>0?'Total tokens '+briefChange(now.tokens,prior.tokens)+'.':'No prior token usage to compare.';
+ if(subscriptionMode())return prefix+tokens+
+  (averageKnown?' Tokens per active task '+briefChange(now.perTask,prior.perTask)+'.':'');
+ if(!Number.isFinite(now.cost)||!Number.isFinite(prior.cost)||now.spend?.missing||prior.spend?.missing){
+  return prefix+'Incomplete pricing. '+tokens;
+ }
+ if(!prior.cost)return prefix+'No prior cost to compare. '+tokens;
+ return prefix+'Estimated cost '+briefChange(now.cost,prior.cost,false)+'. '+tokens;
+}
+function briefShare(amount,base,detailed=false){
+ const share=100*amount/base;
+ const pct=share<0.1?'<0.1':share<100&&share>99.9?'>99.9':
+  detailed||share<10||share>99?Number(share.toFixed(1)):Math.round(share);
+ return pct+'%';
+}
+// The preview ranks savings in Subscription. Search all active groups, before
+// it is limited to three, and never name a winner on incomplete attribution.
+function briefProject(projects,byCost,usage,money){
+ const base=byCost?money.cost:total(usage);
+ if(projects.length<2||!base)return null;
+ let best,highest=0,assigned=0,tied=false;
+ for(const {group,events,rank} of projects){
+  if(events.some(e=>!projectViews.get(e.project)?.id))return null;
+  assigned+=events.length;
+  const value=byCost?rank.cost:rank.tokens??events.reduce((n,e)=>n+e.context+e.output,0);
+  if(value>highest){highest=value;best=group;tied=false}
+  else if(value===highest)tied=true;
+ }
+ if(!best||tied||assigned!==usage[0])return null;
+ const link=document.createElement('button');
+ link.type='button';
+ link.className='brief-project';
+ link.innerHTML=projectName(best.label);
+ link.onclick=()=>focusProject(selectedMembers(best));
+ const fragment=document.createDocumentFragment();
+ fragment.append(link,' led with '+briefShare(highest,base,true)+' of '+(byCost?'estimated cost':'tokens')+'. ');
+ return fragment;
+}
+function briefTask(task,label=displayTask(task)){
+ const button=document.createElement('button');
+ button.type='button';
+ button.className='task-link';
+ button.dataset.task=task.n;
+ button.textContent=label;
+ button.onclick=()=>inspect(task.n);
+ return button;
+}
+// Model text is inert. Only known category references become local filters.
+function briefFocus(description,lines,byCost){
+ const parts=lines.usage.split(/\[([a-z_]+)\]/);
+ parts.forEach((part,i)=>{
+  if(i%2===0){description.append(part);return}
+  const label=(i===1&&!parts[0]?title(part):part)+' ('+lines.shares[part]+'%)';
+  if(!reviewSettings.classes.includes(part)){
+   description.append(label);
+   return;
+  }
+  const link=document.createElement('button');
+  link.type='button';
+  link.className='brief-type';
+  link.id='briefType-'+part;
+  link.textContent=label;
+  link.title='View '+part+' tasks by '+(byCost?'estimated cost':'total tokens');
+  link.onclick=()=>{
+   el('cls').value=part;
+   el('taskOrder').value=byCost?'cost':'tokens';
+   openFromOverview(link,'tasks');
+  };
+  description.append(link);
+ });
+ description.append(' ');
+}
+function briefRecommendation(pending,money){
+ const action=el('briefAction');
+ action.replaceChildren();
+ action.classList.toggle('brief-linked',pending.length>0);
+ if(!pending.length){
+  action.append(money.partial?'Check missing rates before comparing savings.':
+   'No pending savings match your review settings.');
+  return;
+ }
+ // Same filtering and tie-breaks as Recommendations → Pending savings.
+ const {task,prices}=pending.reduce((a,b)=>compareQueue(a,b,'saveDesc')<=0?a:b);
+ const events=taskCalls(task.n);
+ const projects=taskProjectLabels(events);
+ const summary=document.createElement('span');
+ const details=briefTask(task);
+ details.id='briefDetails';
+ details.title='See the recorded settings, estimated savings and why this task was flagged';
+ details.setAttribute('aria-label',displayTask(task)+'. '+details.title);
+ summary.append(details);
+ if(projects.length){
+  const source=document.createElement('span'),project=document.createElement('bdi');
+  source.className='brief-source';
+  project.textContent=projects[0];
+  source.append('in ',project);
+  if(projects.length>1)source.append(' +'+(projects.length-1)+' more');
+  summary.append(' ',source);
+ }
+ summary.append(document.createElement('br'));
+ const trial=task.trials.length===1?task.trials[0]:null;
+ const models=modelEfforts(events.filter(e=>!e.worker));
+ const concrete=trial&&models.length===1&&models[0][0]===task.m&&models[0][1].size===1;
+ if(concrete){
+  const effort=[...models[0][1]][0];
+  const known=effort&&effort!=='unset';
+  const model=modelName(task.m);
+  if(task.suggested===task.m){
+   summary.append('For this task only, keep '+model+' and try '+trial[2]+' effort'+(known?' in place of '+effort:'')+'.');
+  }else{
+   summary.append('For this task only, try switching from '+model+(known?' ('+effort+')':'')+' to '+trial[1]+' ('+trial[2]+').');
+  }
+ }else{
+  summary.append(trial?'Compare the model settings used on this task.':'Check this task’s size before choosing a model and effort.');
+ }
+ const amount=document.createElement('span');
+ amount.className='saving';
+ amount.textContent=potential(prices).replaceAll('&lt;','<');
+ // A single comparison would misrepresent a range or a partly priced trial.
+ const compare=concrete&&!prices.partial&&reviewSettings.models.some(m=>m.id===task.suggested);
+ const link=briefTask(task,compare?'Compare · ':'View estimate · ');
+ link.id='briefEstimate';
+ link.append(amount,(prices.partial?' partial':' est.')+(usageMode()?' API':'')+' savings →');
+ link.setAttribute('aria-label',link.textContent+' for '+displayTask(task));
+ if(compare)link.onclick=()=>inspect(task.n,'comparePanel');
+ action.append(summary,link);
+}
+function renderBrief(usage,money,items,pending,projects,latest){
+ const saved=inspection.overviewSummary;
+ const match=saved&&!selectedProjects.size&&saved.period===el('period').value;
+ const lines=match&&saved.lines;
+ const name=lines?'AI summary':'Local summary';
+ el('briefName').textContent=name;
+ const note=lines?(saved.provider==='bedrock'?'Amazon Bedrock':'Claude CLI')+' ('+saved.model+
+  ') described the usage mix. All figures are local. The recommendation is the top pending saving '+
+  'in Recommendations. Select the task to see why it was flagged. No settings are changed.':
+  saved&&!match?'The saved AI summary covers a different selection. These figures are calculated locally.':
+  'Calculated offline for this selection. To generate AI commentary, open Settings → Optional AI summary.';
+ el('briefHelp').innerHTML=tipButton(name,note);
+ if(match&&saved.unavailable)el('briefName').textContent='Local summary · AI unavailable';
+ el('briefTrend').textContent=briefTrend(latest);
+
+ const byCost=!usageMode()&&!money.missing&&money.cost>0;
+ const measure=item=>byCost?item.prices.cost:total(item.sum);
+ const driver=items.filter(item=>!item.task.unattributed&&measure(item)>0)
+  .reduce((best,item)=>!best||measure(item)>measure(best)?item:best,null);
+ const usageLine=el('briefUsage'),project=briefProject(projects,byCost,usage,money);
+ const description=document.createElement('span');
+ if(project)description.append(project);
+ if(lines)briefFocus(description,lines,byCost);
+ usageLine.replaceChildren(description);
+ usageLine.classList.toggle('brief-linked',Boolean((lines||project)&&driver));
+ if(driver){
+  const pct=briefShare(measure(driver),byCost?money.cost:total(usage));
+  if(lines||project)usageLine.append(briefTask(driver.task,
+   (byCost?'Highest cost':'Most tokens')+' · Task '+driver.task.n+' · '+pct+' →'));
+  else usageLine.append(briefTask(driver.task),' accounted for '+pct+' of '+(byCost?'estimated cost':'tokens')+'.');
+ }else if(!lines&&!project)usageLine.append('No individual task to highlight.');
+
+ briefRecommendation(pending,money);
+}
+function renderOverview(usage,money,count,latest){
  el('emptyOverview').hidden=Boolean(usage[0]);
  el('overviewResults').hidden=!usage[0];
  if(!usage[0]){showEmptyOverview();return}
@@ -54,6 +271,8 @@ function renderOverview(usage,money,count){
  const metrics=taskMode()?cards.slice(0,2):[primary,savings];
  const basis=el('estimateBasis'),comparison=el('comparisonBasis');
  const calls=allCalls.filter(e=>inPeriod(e.ts));
+ const projects=oneProject()?[]:rankedProjects(calls);
+ renderBrief(usage,money,items,pending,projects,latest);
  review.dataset.next='tasks';
  review.textContent='Explore tasks →';
  const pendingLabel='Review '+quantity(pending.length,'task')+' →';
@@ -113,7 +332,7 @@ function renderOverview(usage,money,count){
  el('overviewCosts').innerHTML=(extra.length?'<div class="mode-detail">'+metricCards(extra)+'</div>':'')+
   (calls.length?costBreakdown(calls,taskMode()):'');
  el('tokenTotal').textContent=exact(total(usage))+' incl. cache reads';
- renderPreview(calls,items);
+ renderPreview(projects,items);
 }
 el('showBreakdown').onclick=()=>{
  const panel=el('usagePanel');
@@ -178,14 +397,14 @@ function renderTaskPreview(panel,items){
   }).join('');
  if(!rows.length)panel.insertAdjacentHTML('beforeend','<p class="sub">No calls were linked to a task for these dates.</p>');
 }
-function renderPreview(calls,items){
+function renderPreview(projects,items){
  const panel=el('previewRows');
  const single=oneProject();
  el('projectPreview').setAttribute('aria-label',single?'Tasks':'Projects');
  el('viewProjectTasks').hidden=!single;
  el('viewProjects').textContent=single?'Projects →':projectClusters.size>1?'View all '+quantity(projectClusters.size,'project')+' →':'Explore projects →';
  if(single)return renderTaskPreview(panel,items);
- const rows=rankedProjects(calls).slice(0,3);
+ const rows=projects.slice(0,3);
  renderProjectRows(panel,'<h2>Projects</h2>',rows.map(({group,events,usage})=>
   '<button class="project-line"><span class="project-name">'+projectName(group.label)+'</span>'+
   projectValues(usage??projectUsage(events))+'<span aria-hidden="true">→</span></button>').join(''));
