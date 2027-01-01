@@ -4,7 +4,7 @@
 [![Python 3.11 or newer](docs/images/python-version.svg)](pyproject.toml)
 [![MIT License](docs/images/license-mit.svg)](LICENSE)
 [![CI on main](https://github.com/lilabrooks/claude-code-monitor/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lilabrooks/claude-code-monitor/actions/workflows/ci.yml)
-[![CodeQL on main](https://github.com/lilabrooks/claude-code-monitor/actions/workflows/github-code-scanning/codeql/badge.svg?branch=main)](https://github.com/lilabrooks/claude-code-monitor/actions/workflows/github-code-scanning/codeql)
+[![CodeQL on main](https://github.com/lilabrooks/claude-code-monitor/actions/workflows/codeql.yml/badge.svg?branch=main)](https://github.com/lilabrooks/claude-code-monitor/actions/workflows/codeql.yml)
 
 **Understand where your Claude Code tokens go and where you could save.**
 
